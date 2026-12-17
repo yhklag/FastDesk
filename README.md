@@ -143,6 +143,42 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 原生桌面自主操作实验
+
+这是独立的 Windows 实验入口。[出题与评分](native_challenge.py) 在临时桌面上用虚构的仓库、翻译草稿和文本文件启动 Gitk、Qt Linguist、Notepad4。只允许写两个测试草稿。界面观测和反馈由 [panels.py](panels.py) 与 [Panel.cs](Panel.cs) 提供。[规划器](freeplan.py) 根据目标、可见控件和本地 OCR 结果生成动作，不接收应用操作脚本或标准答案。程序启动参数和评分器知道软件和文件类型。
+
+- 每题重开三款程序，首次清空操作经验。复测更换数据，另跑同输入、无经验对照。按组交替先后次序。计时含识别、模型延迟、纠错、真实编辑和核验。准备样本和启动程序另记为 `launch_ms`。本地 OCR 引擎可能跨组预热。
+- [规则学习](grounding.py) 只从验收通过的操作记录归纳字段计算。SQL 投影只在有指令预算和只读授权限制的内存库中执行。目标和控件结构必须匹配，并须重新计算本次数据。重放原样本不能证明新样本会正确，独立评分仍会执行。
+- 范围限于合成数据、已启动窗口和有限动作，包括控件选择、填写、受限按钮、调整视图。视觉用于补足自绘内容，写入依赖控件或原生编辑器接口。不会自由探索系统菜单、安装软件或操作真实项目。一次独立干扰测试会故意将首个写入值改成 REVIEW。
+- 只在可信测试账户使用。临时桌面与进程组不隔离磁盘、网络或应用设置。选择云模型时会向服务商发送目标、测试窗口标题、OCR 文字、控件标签、字段值及操作反馈。截图本地保存。生成规则还会发送已成功任务中的合成数据和预期写入值。不要使用私人文件，不加载他人提供的配置、记录或规则。测试日志、学习结果及第三方软件不得加入提交。
+
+### 复现原生桌面实验
+
+使用 Windows x64、Python 3.13、.NET Framework 4.x、Git for Windows（含 Gitk 和 wish）、含 Windows 平台插件的 Qt Linguist 6 及 [Notepad4 英文便携版](https://github.com/zufuliu/notepad4/releases/tag/v26.12r6496)。在仓库之外建立一个工作目录并准备 tools.json。下例路径需替换成自己核验过的安装位置。
+
+```json
+{"git":"C:/Program Files/Git","qt":"C:/lab/qt/bin/linguist.exe","editor":"C:/lab/editor/Notepad4.exe"}
+```
+
+```powershell
+& $py -m pip install -r requirements-vision.txt
+$lab = Join-Path $env:TEMP ("native-test-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $lab | Out-Null
+$tools = 'C:/lab/tools.json'
+# 默认使用本地 Ollama 与 qwen3-vl:8b。只有选择云端实验时才启用下一行，密钥从安全的进程环境注入。
+# $env:FASTDESK_PROVIDER = 'deepseek'
+& $py -B -X utf8 native_challenge.py "$lab/paired" $tools 3 26412
+# 规则归纳使用 DeepSeek。下列步骤只适用于明确选择该服务并配置 DEEPSEEK_API_KEY 的用户。
+if ($env:FASTDESK_PROVIDER -eq 'deepseek') {
+    & $py -B -X utf8 grounding.py "$lab/paired" "$lab/rules"
+    & $py -B -X utf8 native_challenge.py "$lab/transfer" $tools 3 42871 "$lab/rules"
+    $env:FASTDESK_PROVIDER = 'local'
+    & $py -B -X utf8 native_challenge.py "$lab/local" $tools 6 42871 "$lab/rules"
+}
+```
+
+传入规则目录且使用本地模式时，只运行复测与干扰，不做云端对照。若规则不匹配，本地模式可能调用本地模型。查看 results.json 和分组 log.json 中的 passed、audit、local_plan、model_plans 及逐步记录，退出码不代表每题成功。模型输出、站点响应和本机环境会影响结果。持续集成只执行单元测试与已有演示。
+
 ## 陌生软件黑箱实验
 
 [实验入口](unknown_acceptance.py) 使用临时 Chromium 浏览器环境和可信的本地命令行程序。应用名单、测试数据和评分器在执行引擎之外。启动时需要联网加载网页，使用真实网页代码，站点可用性和页面改版会影响结果。仅运行内置合成测试，切勿替换为敏感数据。

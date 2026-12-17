@@ -103,7 +103,7 @@ def intent_provider():
     return provider
 
 
-def cloud_intent(provider, prompt, instruction):
+def cloud_intent(provider, prompt, instruction, *, reason=False):
     """Send a text objective only. Never follow redirects or include error bodies in reports."""
     if provider not in ("openai", "deepseek") or not isinstance(instruction, str):
         raise ValueError("Expected a cloud provider and a text instruction")
@@ -118,8 +118,9 @@ def cloud_intent(provider, prompt, instruction):
         payload.update(model="gpt-4.1-mini", max_completion_tokens=240, store=False)
     else:
         host, path = "api.deepseek.com", "/chat/completions"
-        payload.update(model="deepseek-flash", max_tokens=240, thinking={"type": "disabled"})
-    conn = http.client.HTTPSConnection(host, timeout=15)
+        payload.update(model="deepseek-flash", max_tokens=6200 if reason else 240,
+                       thinking={"type": "enabled" if reason else "disabled"})
+    conn = http.client.HTTPSConnection(host, timeout=60 if reason else 15)
     try:
         conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json",
                                                         "Authorization": "Bearer " + key})
