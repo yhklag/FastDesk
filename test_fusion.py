@@ -58,8 +58,9 @@ class ReviewTests(unittest.TestCase):
     def test_visual_conflict_blocks_computation(self):
         row = dict(kind="Edit", text="Batch:642|Status:Approved|Amount:141")
         area = SimpleNamespace(width=80, height=25, size=(80, 25))
-        with patch.object(fusion, "pixels", return_value=area), patch.object(
-                fusion, "ocr", return_value=[dict(text="Batch:642|Status:Approved|Amount:147", score=.96)]):
+        with patch.object(fusion, "pixels", return_value=area), \
+                patch.object(fusion, "trim_blank_margin", return_value=area), \
+                patch.object(fusion, "ocr", return_value=[dict(text="Batch:642|Status:Approved|Amount:147", score=.96)]):
             with self.assertRaisesRegex(tasks.Stop, "不符"):
                 fusion.read_page(None, [row], fusion.parse(GOAL), None)
 
