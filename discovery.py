@@ -73,7 +73,7 @@ def catalog(root):
     return entries
 
 
-def candidates(entries, excluded, *, media=False, documents=False, portable=False):
+def candidates(entries, excluded, *, media=False, documents=False, portable=False, assets=False):
     found = {}
     for name, data in entries.items():
         if name in SEEN or name in excluded:
@@ -85,6 +85,10 @@ def candidates(entries, excluded, *, media=False, documents=False, portable=Fals
         meta = {**item, **item.get("architecture", {}).get("64bit", {})}
         url = meta.get("url", "")
         desc = meta.get("description", "")
+        if assets and isinstance(url, list) and url and isinstance(meta.get("hash"), list) and meta["hash"]:
+            desc = re.sub(r"(?i)\(with plugins\)", "", desc)
+            url = url[0]
+            meta = dict(meta, hash=meta["hash"][0])
         rights = meta.get("license", "")
         if isinstance(rights, dict):
             rights = rights.get("identifier", "")
@@ -101,6 +105,8 @@ def candidates(entries, excluded, *, media=False, documents=False, portable=Fals
             continue
         if not re.fullmatch("[a-f0-9]{64}", str(meta.get("hash"))) or not meta.get("shortcuts"):
             continue
+        if assets and "Freeware" in rights.split("|"):
+            rights = "Freeware"
         if not re.match(
             "BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL"
             + ("|HPND" if documents else "")
@@ -116,13 +122,15 @@ def candidates(entries, excluded, *, media=False, documents=False, portable=Fals
             kinds += "|documents?|readers?|subtitle|spreadsheets?|csv|viewers?|journals?|charts?|data|tables?|PDF|office|books?|notes?|organizers?|converters?"
         if portable:
             kinds += "|log|logs|tail|logfile|notepad|spreadsheet|notebook|e-book|office|journal"
+        if assets:
+            kinds += "|graphic|audio|archiver|sound|music|sprites?|converter|wav|effects|maps"
         if not re.search(r"\b(" + kinds + r")\b", desc, re.I):
             continue
         if re.search(
             "script|remote|password|security|network|game|registry|encrypt|plugin|system|executable|"
             "backup|launcher|compiler|debug|process|disassembl|drive|screenshot|capture|download|peer.to.peer|"
             "firmware|terminal|server|database|monitor|keyboard|hotkey|browser|recorder|macro",
-            desc,
+            re.sub(r"\bprocessing\b", "", desc, flags=re.I) if assets else desc,
             re.I,
         ):
             continue
@@ -130,6 +138,8 @@ def candidates(entries, excluded, *, media=False, documents=False, portable=Fals
         if not re.fullmatch(r"[\w .+-]+\.exe", exe, re.I):
             continue
         found[name] = dict(url=url, version=meta["version"], digest=meta["hash"], exe=exe, desc=desc)
+        if assets:
+            found[name]["assets"] = True
         if documents:
             found[name]["limit"] = (192 if portable else 128) << 20
     return found
@@ -243,6 +253,23 @@ def download_parts(url, limit):
         return first + b"".join(ex.map(block, range(step, length, step)))
 
 
+def confirmed_download(url, limit):
+    """Some mirrors return a small HTML page linking to the identical URL."""
+    import http.cookiejar
+
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    for headers in ({}, {"Referer": url}):
+        with opener.open(urllib.request.Request(url, headers=headers), timeout=25) as res:
+            if res.url != url or int(res.headers.get("Content-Length", "0")) > limit:
+                raise ValueError("Unexpected download")
+            data = res.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("Oversized")
+            if data.startswith(b"PK") or len(data) > 4096 or f'href="{url}"'.encode() not in data:
+                return data
+    raise ValueError("Unresolved download")
+
+
 def materialize(root, info, target):
     archive = root / (info["digest"] + ".zip")
     limit = info.get("limit", 96 << 20)
@@ -250,6 +277,13 @@ def materialize(root, info, target):
         raise ValueError("Oversized")
     fetch = download_parts if "limit" in info else download
     data = archive.read_bytes() if archive.exists() else fetch(info["url"], limit)
+    if (
+        info.get("assets")
+        and not archive.exists()
+        and len(data) < 4096
+        and f'href="{info["url"]}"'.encode() in data
+    ):
+        data = confirmed_download(info["url"], limit)
     if hashlib.sha256(data).hexdigest() != info["digest"]:
         raise ValueError("Unverified release")
     if not archive.exists():

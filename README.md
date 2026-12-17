@@ -143,6 +143,27 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 跨软件素材编辑实验
+
+[relay.py](relay.py) 根据最终目标、两份合成交付副本和可选的成功经验决定软件与操作。[relaybench.py](relaybench.py) 单独出题并从磁盘验收音频采样、图像方向和像素。只在一次性 Windows 测试环境运行。它会下载并启动第三方程序、调用付费模型，务必先读 [安全说明](SECURITY.md)。
+
+- 从固定版本的 Scoop Extras 目录筛选候选。模型根据描述提名，排除过去用过的应用。对已缓存的提名按模型排名、压缩包大小和界面依赖估计探索成本，优先使用缓存。不同程序并行启动，按进程和文件名判断是否已打开素材。
+- 记录原始窗口和每次编辑后的可见画面、轮廓、色块重心与强度分布，按内容摘要复用同一画面的特征。模型推理时，界面线程可以查找菜单或执行另一窗口的操作。涉及原始方向时，在本地对匹配的色块做几何配准，根据结果重新测量和纠偏。
+- 只从整题验收通过的运行提取经验。相同版本的菜单提示仍须在实际点击时核对。换程序时，先独立判断目标效果，再尝试把成功经验绑定到新菜单，并核对前后变化。不会跨程序重放旧坐标或命令编号。
+- 目前限于两份测试素材、受限的编辑菜单及可识别的保存弹窗。高对比色块和轮廓是主要视觉线索。自然照片、缩放、复杂轨道和自绘画布可能难以处理。这是实验入口，未改变默认 MCP 行为。
+
+在 Windows x64 准备 Python 3.13、.NET Framework 4.x 和环境变量 `DEEPSEEK_API_KEY`，使用私有缓存和新的结果目录。
+
+```powershell
+python -m pip install -r requirements-vision.txt
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B relaybench.py autolab-edit-run autolab-edit-cache --seed 739446 --pairs 2 --run-portable
+```
+
+每组七次。首题联动编辑音频和封面，次题排除首题所用程序，按两张原图的关系修改交付件。复跑更换素材，与无经验组共用同一输入种子。两组调换对照顺序。检查 `results.json`、各次 `trace.json`、成品与原图。比较前先核对实际软件版本、输入和经验是否命中。模型选择可能变化，缓存缺失时下载可能超过 210 秒的单次限时。
+
+`total_ms` 包括选型、启动、观察、编辑和验收。另看 `wall_ms` 了解私有桌面的创建与清理开销。`overlap_ms` 记录规划请求与菜单探索或命令派发的重叠区间，`cross_input_ms` 只计跨窗口的模型请求与命令派发重叠。两者包含网络等待或控件查询，均不能直接折算为提速。`transfer` 只统计来源程序不同、成功匹配视觉变换的编辑步骤。
+
 ## 长表与多页桌面实验
 
 [horizon.py](horizon.py) 是独立实验入口的执行引擎。[horizonbench.py](horizonbench.py) 只把最终目标、素材目录、软件目录缓存、排除名单和可选的成功经验交给它。出题、验收和执行分开。仅使用合成资料，先读 [安全说明](SECURITY.md)。实验会下载和运行第三方程序，调用付费云端推理。
