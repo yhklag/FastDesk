@@ -339,8 +339,9 @@ def permitted(path):
     )
 
 
-def replace(h, content):
-    if len(content) > 300 or not content.isprintable():
+def replace(h, content, *, multiline=False):
+    printable=content.replace("\n","").replace("\t","") if multiline else content
+    if len(content) > 300 or not printable.isprintable():
         raise ValueError("Plain short fields only")
     for enc in ("utf-16le", "utf8"):
         if enc == "utf8" and not content.isascii():

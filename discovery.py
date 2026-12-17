@@ -73,7 +73,7 @@ def catalog(root):
     return entries
 
 
-def candidates(entries, excluded, *, media=False):
+def candidates(entries, excluded, *, media=False, documents=False):
     found = {}
     for name, data in entries.items():
         if name in SEEN or name in excluded:
@@ -88,17 +88,25 @@ def candidates(entries, excluded, *, media=False):
         rights = meta.get("license", "")
         if isinstance(rights, dict):
             rights = rights.get("identifier", "")
-        if not isinstance(url, str) or not re.fullmatch(
-            r"https://github\.com/[\w.-]+/[\w.-]+/releases/download/[^?#]+\.zip", url, re.I
-        ):
+        if not isinstance(url, str):
+            continue
+        github = re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/releases/download/[^?#]+\.zip", url, re.I)
+        mirror = documents and re.fullmatch(
+            r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/[\w./+-]+\.zip", url, re.I
+        )
+        if not (github or mirror):
             continue
         if not re.fullmatch("[a-f0-9]{64}", str(meta.get("hash"))) or not meta.get("shortcuts"):
             continue
-        if not re.match("BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL", rights, re.I):
+        if not re.match(
+            "BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL" + ("|HPND" if documents else ""), rights, re.I
+        ):
             continue
         kinds = "editors?|drawing|paint|sketch|painting|notepad|graphics"
         if media:
             kinds += "|photos?|images?|pdf|viewers?|sprite|illustration|audio|diagrams?"
+        if documents:
+            kinds += "|documents?|readers?|subtitle|spreadsheets?|csv|viewers?|journals?|charts?|data|tables?|PDF|office|books?|notes?|organizers?|converters?"
         if not re.search(r"\b(" + kinds + r")\b", desc, re.I):
             continue
         if re.search(
@@ -113,6 +121,8 @@ def candidates(entries, excluded, *, media=False):
         if not re.fullmatch(r"[\w .+-]+\.exe", exe, re.I):
             continue
         found[name] = dict(url=url, version=meta["version"], digest=meta["hash"], exe=exe, desc=desc)
+        if documents:
+            found[name]["limit"] = 128 << 20
     return found
 
 
@@ -165,9 +175,65 @@ def discover(root, goal, inputs, exclude=(), cached=None, fallbacks=None, *, med
     )
 
 
+def download_parts(url, limit):
+    """Bound concurrent reads on slow mirrors. materialize verifies the assembled digest before use."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    step = 1 << 20
+
+    def part(endpoint, offset, stop, total=None):
+        req = urllib.request.Request(
+            endpoint, headers={"Range": f"bytes={offset}-{stop}", "User-Agent": "FastDesk"}
+        )
+        with urllib.request.urlopen(req, timeout=25) as res:
+            if not res.url.startswith("https://"):
+                raise ValueError("Non-HTTPS source")
+            if res.status == 200 and offset == 0 and total is None:
+                if int(res.headers.get("Content-Length", 0)) > limit:
+                    raise ValueError("Oversized")
+                data = res.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("Oversized")
+                return data, res.url, len(data)
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", res.headers.get("Content-Range", ""))
+            if res.status != 206 or not match:
+                raise ValueError("Missing range")
+            left, right, length = map(int, match.groups())
+            if (
+                length > limit
+                or (total is not None and length != total)
+                or left != offset
+                or right != min(length - 1, stop)
+            ):
+                raise ValueError("Mismatched range")
+            data = res.read(right - left + 2)
+            if len(data) != right - left + 1:
+                raise ValueError("Short range")
+            return data, res.url, length
+
+    first, endpoint, length = part(url, 0, step - 1)
+    if len(first) == length:
+        return first
+
+    def block(pos):
+        for attempt in range(2):
+            try:
+                return part(endpoint, pos, min(pos + step, length) - 1, length)[0]
+            except (OSError, ValueError):
+                if attempt:
+                    raise
+
+    with ThreadPoolExecutor(6) as ex:
+        return first + b"".join(ex.map(block, range(step, length, step)))
+
+
 def materialize(root, info, target):
     archive = root / (info["digest"] + ".zip")
-    data = archive.read_bytes() if archive.exists() else download(info["url"], 96 << 20)
+    limit = info.get("limit", 96 << 20)
+    if archive.exists() and archive.stat().st_size > limit:
+        raise ValueError("Oversized")
+    fetch = download_parts if "limit" in info else download
+    data = archive.read_bytes() if archive.exists() else fetch(info["url"], limit)
     if hashlib.sha256(data).hexdigest() != info["digest"]:
         raise ValueError("Unverified release")
     if not archive.exists():
@@ -188,6 +254,15 @@ def materialize(root, info, target):
                 raise ValueError("Unsafe path")
         z.extractall(target)
     hits = list(target.rglob(info["exe"]))
+    if not hits and info.get("version"):
+        # Some desktop ZIPs append the manifest version to the shortcut name.
+        match = (
+            re.escape(Path(info["exe"]).stem)
+            + "[-_]"
+            + re.escape(info["version"])
+            + r"(?:[-_](?:x?64|amd64))?\.exe"
+        )
+        hits = [p for p in target.rglob("*.exe") if re.fullmatch(match, p.name, re.I)]
     if len(hits) != 1 or not hits[0].is_file() or not hits[0].resolve().is_relative_to(target.resolve()):
         raise ValueError("Unexpected executable")
     return hits[0]

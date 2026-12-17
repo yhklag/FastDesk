@@ -143,6 +143,25 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 跨软件文档与视觉语义实验
+
+[deskbench.py](deskbench.py) 生成测试资料，独立验收磁盘成品。[seek.py](seek.py) 收到自然语言目标、素材目录、软件包缓存和可选的排除名单与已验证经验。执行器收不到题号、标准答案、软件名要求或操作步骤。只用合成资料，先读 [安全说明](SECURITY.md)。该实验会下载和运行第三方软件，并使用付费云端推理。
+
+- 在固定版本的 Scoop Extras 清单中筛选便携程序。排除前期实验软件，模型为每份输入提名候选。优先使用缓存包，并按模型次序、体积和可能的界面框架评估启动成本。ZIP 包摘要与清单相符才解压，版本化文件名必须唯一。新实验允许最大 128 MiB 压缩包，分段下载仅在服务器支持时启用。
+- 在新 Windows 桌面上并行启动程序。原生消息和 UI Automation 负责文档、表格、菜单、另存为和导出。原生菜单可直接按实时层级派发命令，自绘菜单则按控件位置展开。没有可读文本的窗口交给本机 Qwen3-VL 识别。DeepSeek 负责选择程序、规划和核对内容。首次生成的两份正文不一致时，依据窗口数据再裁决。
+- 程序只保存到实验目录中指定的新文件名。成品验收通过后，下一次可按当前界面重新匹配曾成功的控件。换软件时重新选择并生成内容，尝试复用已验证的菜单语义及对话框操作。不会复用旧数据或绝对坐标。
+- 操作范围限于允许的文档控件、少量中英文菜单和标准保存对话框。大文档、滚动区、语义相似物、不可见字段、非标准弹窗、软件包可用性和模型误判都可能影响结果。不能用于生产数据或真实业务提交。
+
+在 Windows x64、Python 3.13 和 .NET Framework 4.x 环境中准备本机 Ollama 及 `qwen3-vl:8b`，通过环境变量设置 `DEEPSEEK_API_KEY`。请使用可丢弃的测试账户或虚拟机，专用私有缓存及不存在的结果目录。
+
+```powershell
+python -m pip install -r requirements-vision.txt scikit-image==0.25.2
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B deskbench.py desk-run desk-cache --seed 671263 --pairs 2 --run-portable
+```
+
+每组七次。第一题从字幕轨和人员表生成带 BOM 的 UTF-8 清单和 HTML，换数据后比较有无经验。第二题排除首题软件，从 PDF 照片与价目表生成认领清单，分别比较跨任务旧例与无经验、换数据后本题经验与无经验。两组交替先后顺序。每次都新建窗口，软件包缓存跨次保留。首次下载可能超过单次 210 秒限时。检查 `trace.json` 的实际软件、复用动作、失败和成品。只有软件和输入一致，且经验确实生效，才能直接比较同一环境下的迁移收益。`results.json` 中的 `total_ms` 包含选型、启动、识别、模型、编辑和成品核验，`wall_ms` 另含测试环境创建和清理。
+
 ## 纹理画布与跨窗口视觉实验
 
 [实验入口](routebench.py) 在临时 Windows 桌面上运行。会下载并启动第三方程序，向 DeepSeek 发送测试目标、候选描述、结构化视觉信息及操作反馈。仅在隔离测试账户或虚拟机中使用合成素材。先读 [安全说明](SECURITY.md)。
