@@ -143,6 +143,26 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 纹理画布与跨窗口视觉实验
+
+[实验入口](routebench.py) 在临时 Windows 桌面上运行。会下载并启动第三方程序，向 DeepSeek 发送测试目标、候选描述、结构化视觉信息及操作反馈。仅在隔离测试账户或虚拟机中使用合成素材。先读 [安全说明](SECURITY.md)。
+
+- 出题器使用 scikit-image 自带的砾石纹理和火箭照片生成带彩色标记的输入，用咖啡和硬币照片出不带色标的灰度题，另生成 PDF 或 JPEG 参考卡。执行器只收到目标、素材目录、已验证的经验和排除名单。它不能读取评分器的坐标和标准答案。题目包括路线标注、竖版重排、现场照片复核及两处局部图匹配。输出必须由真实软件保存。
+- [发现模块](discovery.py) 从固定的 Scoop Extras 公开目录筛选，排除历史测试软件。模型按目标对每份输入的候选排序并判断可编辑素材，已下载的软件包优先，组内遵循模型排名。已缓存的程序没有可用窗口时，允许在操作前重新启动一次。启动失败或画面无法核对时，可尝试后续候选。启动器允许跳过可选的新手引导、确认当前语言。程序可能保存设置。
+- [视觉模块](scene.py) 从窗口图像提取有色标记，以点对估计缩放和位移，用输入图片的缩略图复核画布。PDF 的色标和照片只从渲染后的窗口读取。无色标时可用 SIFT 特征和 RANSAC 定位多个局部匹配，再投影到校验过的画布上。结合 UI Automation、图标形状及本地 Qwen3-VL 识别未命名工具。窗口绘制请求失败时不截取前台桌面。
+- [规划与反馈](surface.py) 从可见操作生成计划并复核。在翻转和旋转操作可用时，可推演各点的位置变化，并让模型从可达的布局中选择。只有验收通过的经验才能重用。同目标按当前图例、控件含义和缩放重绑定，换目标时只提供旧例子并重新规划。模型和视觉判断仍可能出错。
+- [原生输入](direct.py) 向验证后的目标窗口发送鼠标消息。快速模式适合能按端点画线的工具，不能保证自由画笔也能插值。实验比较每段只发一次拖动移动与每隔约四像素发一次移动，分开记录发送时间与整体时间。
+
+使用 Windows x64、Python 3.13、.NET Framework 4.x、Ollama 及本地 `qwen3-vl:8b`，将 `DEEPSEEK_API_KEY` 放在进程环境中。使用新输出目录和自己控制的空缓存。云端推理可能收费。第一次下载较慢，单次试验有 165 秒时限，超时按失败计。运行前确认磁盘空间和网络条件。
+
+```powershell
+python -m pip install -r requirements-vision.txt scikit-image==0.25.2
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B routebench.py field-runs field-cache --pairs 2 --seed 870229 --run-portable
+```
+
+每组 10 次。首次清空经验，换数据复测和密集输入对照共用首次经验，另有同素材无经验对照。改题测试要求重排方向。换软件时排除本组首次选中的两个程序，比较有无前例，再换数据复测。对照按组交替先后。最后两题用无标记灰度照片和局部图，复测改变图片和目标方向。只学会选择软件时仍需重新规划。用 `results.json` 和逐次 `trace.json` 核对实际程序、原料和计划。时间单位为毫秒。总任务耗时含启动、选型、操作和成品验收，墙钟时间另含创建与清理。不能把纯消息发送速度当作整题速度。该实验覆盖有可区分色标或有可匹配纹理的图片、有限的工具和固定输入种类。原始证据只留在本机。
+
 ## 自主发现和启动桌面软件
 
 这是一个单独运行的 Windows 实验。只使用无敏感信息的临时测试账户或虚拟机。先阅读 [安全说明](SECURITY.md)。实验会联网下载和启动第三方程序，使用已配置的 DeepSeek API，可能产生费用。应用和模型都可能出错。

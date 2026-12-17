@@ -14,7 +14,8 @@ import win32api
 import win32gui as gui
 import win32process
 import win32service
-from PIL import ImageGrab
+import win32ui
+from PIL import Image
 
 import discovery
 import native
@@ -147,9 +148,37 @@ def children(h):
     return result
 
 
+def render(proc, h):
+    """Use an initially blank client bitmap. Never fall back to the visible desktop."""
+    private_desktop()
+    if proc.poll() is not None or pid(h) != proc.pid or not gui.IsWindowVisible(h):
+        raise ValueError("Unbound window")
+    w, d = gui.GetClientRect(h)[2:]
+    if min(w, d) < 1 or w * d > 16000000:
+        raise ValueError("Unexpected dimensions")
+    handle = gui.GetDC(h)
+    dc = win32ui.CreateDCFromHandle(handle)
+    local = dc.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    try:
+        bmp.CreateCompatibleBitmap(dc, w, d)
+        local.SelectObject(bmp)
+        local.FillSolidRect((0, 0, w, d), 0)
+        if not ctypes.windll.user32.PrintWindow(ctypes.c_void_p(h), ctypes.c_void_p(local.GetSafeHdc()), 3):
+            raise ValueError("Window does not support direct painting")
+        if proc.poll() is not None or pid(h) != proc.pid:
+            raise ValueError("Changed window")
+        return Image.frombytes("RGB", (w, d), bmp.GetBitmapBits(True), "raw", "BGRX")
+    finally:
+        local.DeleteDC()
+        dc.DeleteDC()
+        gui.ReleaseDC(h, handle)
+        gui.DeleteObject(bmp.GetHandle())
+
+
 def inspect(bridge, proc, folder, tag):
     h = active(proc)
-    frame = ImageGrab.grab(window=h)
+    frame = render(proc, h)
     frame.save(folder / (tag + ".png"))
     try:
         rows = bridge.call(h)["rows"]
@@ -519,7 +548,7 @@ class Page:
             self.probe = True
             return "inspect icons"
         if kind in ("tool", "color"):
-            live = ImageGrab.grab(window=h)
+            live = render(self.proc, h)
             x, y = obj
             area = x - 3, y - 3, x + 4, y + 4
             if live.crop(area).tobytes() != self.frame.crop(area).tobytes():

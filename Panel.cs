@@ -15,7 +15,8 @@ class Panel {
         var filter = new List<Condition>();
         foreach (var kind in new [] { ControlType.Edit, ControlType.Document, ControlType.Button,
             ControlType.Text, ControlType.ListItem, ControlType.TreeItem, ControlType.DataItem,
-            ControlType.TabItem, ControlType.MenuItem, ControlType.Custom })
+            ControlType.TabItem, ControlType.MenuItem, ControlType.Custom,
+            ControlType.RadioButton, ControlType.CheckBox, ControlType.SplitButton })
             filter.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, kind));
         filter.Add(new PropertyCondition(AutomationElement.IsPasswordProperty, true));
         var cache = new CacheRequest();

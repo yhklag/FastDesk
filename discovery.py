@@ -17,6 +17,7 @@ import planner
 
 REVISION = "1b0e9501732e1fb92f364fa2218a6d6d1bdd41e9"
 CONTENTS = "8bf3c702497a7167893ef5a406656b861b4ad50ce57ae16c6bd726a99f72dbd2"
+LAST_TRIAL = {"lazpaint", "photodemon", "notepad3", "notepad2-mod"}
 SEEN = {
     "notepadplusplus",
     "notepad4",
@@ -42,6 +43,8 @@ def download(url, limit):
     with urllib.request.urlopen(url, timeout=25) as res:
         if not res.url.startswith("https://"):
             raise ValueError("Non-HTTPS source")
+        if int(res.headers.get("Content-Length", "0")) > limit:
+            raise ValueError("Oversized")
         data = res.read(limit + 1)
         if len(data) > limit:
             raise ValueError("Oversized")
@@ -70,7 +73,7 @@ def catalog(root):
     return entries
 
 
-def candidates(entries, excluded):
+def candidates(entries, excluded, *, media=False):
     found = {}
     for name, data in entries.items():
         if name in SEEN or name in excluded:
@@ -93,10 +96,14 @@ def candidates(entries, excluded):
             continue
         if not re.match("BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL", rights, re.I):
             continue
-        if not re.search(r"\b(editors?|drawing|paint|sketch|painting|notepad|graphics)\b", desc, re.I):
+        kinds = "editors?|drawing|paint|sketch|painting|notepad|graphics"
+        if media:
+            kinds += "|photos?|images?|pdf|viewers?|sprite|illustration|audio|diagrams?"
+        if not re.search(r"\b(" + kinds + r")\b", desc, re.I):
             continue
         if re.search(
             "script|remote|password|security|network|game|registry|encrypt|plugin|system|executable|"
+            "backup|launcher|compiler|debug|process|disassembl|drive|screenshot|capture|download|peer.to.peer|"
             "firmware|terminal|server|database|monitor|keyboard|hotkey|browser|recorder|macro",
             desc,
             re.I,
@@ -123,17 +130,28 @@ def decide(prompt, data, fallbacks):
         return planner.structured(SimpleNamespace(stack=stack, model=None), prompt, data)
 
 
-def discover(root, goal, inputs, exclude=(), cached=None, fallbacks=None):
+def discover(root, goal, inputs, exclude=(), cached=None, fallbacks=None, *, media=False):
     entries = catalog(root)
-    pool = candidates(entries, set(exclude))
+    pool = candidates(entries, set(exclude) | (LAST_TRIAL if media else set()), media=media)
     brief = {k: v["desc"][:140] for k, v in pool.items()}
     key = hashlib.sha256(json.dumps([goal, sorted(inputs), brief], sort_keys=True).encode()).hexdigest()
     reuse = cached and cached["key"] == key
+    editable = None
     if reuse:
         choices = cached["choices"]
+        editable = cached.get("editable")
     else:
         query = dict(goal=goal, inputs=sorted(inputs), available=brief)
-        raw = decide(PICK, query, fallbacks if fallbacks is not None else [])["choices"]
+        if media:
+            query["format"] = (
+                "在 choices 旁边额外给出 editable 字段，字符串，唯一允许修改的输入文件名。参考资料不能修改。"
+            )
+        decision = decide(PICK, query, fallbacks if fallbacks is not None else [])
+        raw = decision["choices"]
+        if media:
+            editable = decision.get("editable")
+            if editable not in inputs:
+                raise ValueError("No identified output")
         choices = {}
         for file in inputs:
             names = raw.get(file, [])
@@ -142,7 +160,9 @@ def discover(root, goal, inputs, exclude=(), cached=None, fallbacks=None):
             choices[file] = list(dict.fromkeys(v for v in names if isinstance(v, str) and v in pool))[:5]
             if not choices[file]:
                 raise ValueError("No candidate selected for " + file)
-    return pool, dict(key=key, index=len(entries), candidates=brief, choices=choices, reuse=bool(reuse))
+    return pool, dict(
+        key=key, index=len(entries), candidates=brief, choices=choices, reuse=bool(reuse), editable=editable
+    )
 
 
 def materialize(root, info, target):
