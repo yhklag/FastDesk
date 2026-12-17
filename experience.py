@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -20,8 +21,18 @@ class Hints:
         self.entries = {}
         if self.path is None:
             return
-        if self.path.resolve() != self.path.absolute():
+        # Windows can expand an 8.3 alias without redirecting the directory.
+        if ".." in self.path.parts:
             raise ValueError("Unsafe experience path")
+        self.path = self.path.absolute()
+        for part in [*reversed(self.path.parents), self.path]:
+            try:
+                attrs = part.lstat().st_file_attributes
+            except FileNotFoundError:
+                continue
+            if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("Unsafe experience path")
+        self.path = self.path.resolve()
         if self.path.exists():
             if self.path.stat().st_size > 163840:
                 raise ValueError("Experience file too large")

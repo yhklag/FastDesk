@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import win32api
+
 import experience
 import reconcile
 import scout
@@ -15,6 +17,24 @@ from fastdesk import Runner
 
 
 class TableTests(unittest.TestCase):
+    def test_short_windows_path_preserves_same_directory(self):
+        with tempfile.TemporaryDirectory(prefix="FastDesk long directory ") as folder:
+            alias = win32api.GetShortPathName(folder)
+            with patch.dict(os.environ, {"FASTDESK_MEMORY_DIR": alias}):
+                hints = experience.Hints(True)
+                hints.put(("route", "sample"), [experience.token("TabItem", "test")])
+                hints.save()
+                self.assertTrue(hints.path.parent.samefile(folder))
+                self.assertEqual(experience.Hints(True).get("route", "sample"),
+                                 {experience.token("TabItem", "test")})
+
+    def test_reparse_point_is_still_rejected(self):
+        import stat
+        with patch.object(Path, "lstat", return_value=SimpleNamespace(
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            with self.assertRaisesRegex(ValueError, "Unsafe"):
+                experience.Hints(True)
+
     def test_paraphrased_objective_needs_every_clause(self):
         text = "用名称对齐两边的文件，把大小相差至少3的列出来，再合计差额。"
         predicate = reconcile.condition(text)
