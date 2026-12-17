@@ -228,6 +228,11 @@ def main():
     sub.add_parser("serve")
     sub.add_parser("demo")
     sub.add_parser("list")
+    deliver = sub.add_parser("deliver", help="Create a verified report in a new local directory")
+    deliver.add_argument("source")
+    deliver.add_argument("output")
+    deliver.add_argument("goal")
+    deliver.add_argument("--remember", action="store_true", help="Reuse local hashed editor preferences")
     run = sub.add_parser("run")
     run.add_argument("name")
     run.add_argument("--expected")
@@ -241,6 +246,13 @@ def main():
         return
     if args.mode == "demo":
         asyncio.run(execute(args))
+        return
+    if args.mode == "deliver":
+        from delivery import run
+        result = run(args.source, args.output, args.goal, args.remember)
+        print(json.dumps(result, ensure_ascii=False))
+        if result["status"] != "verified":
+            raise SystemExit(1)
         return
     if args.mode == "run":
         result = asyncio.run(execute(args))

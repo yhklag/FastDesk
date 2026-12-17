@@ -121,6 +121,28 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 - `remember` 默认关闭。开启后仅在完整任务成功时保存应用与字段组合、目标名称的哈希提示。提示只调整顺序。用新画面复核读数，编辑区还要与控件值一致。检查 `sources[].steps` 中的 `hint`、`decision` 和 `mismatch`。结果中的 `flagged` 从 1 开始计数。
 - `restore=verified` 表示已回到起始选中项且查询字段相符。`content_verified` 仅表示复原了起始字段值，原来没有明确选中项。并非所有应用状态都可恢复。只在 `status=computed` 时使用汇总，阻断时可能返回部分证据。请自行确认文档版本和来源。两次 OCR 可能产生相同错误，多个窗口的读数也非同一时刻取得。
 
+## 跨软件编辑和导出
+
+`deliver` 在 Windows 临时桌面处理一份小型 UTF-8 CSV。它只接受明确指定的新输出目录。此功能通过本地命令行调用，不把任意文件写入权限开放给 MCP。仅用于非敏感的本地测试数据。
+
+```powershell
+& $py -m pip install -r requirements-delivery.txt
+& $py -m playwright install chromium --only-shell
+& $py -B -X utf8 delivery_acceptance.py .\trial
+& $py -B -X utf8 fastdesk.py deliver .\trial\orders.csv .\new-output '交付一份整理好的 CSV 和题为《到货核对》的 Word 报告及其 PDF 版。每个编号以版本最高的记录为准，只保留状态为已验收的行，金额为数量乘以单价，按金额降序排列，报告含明细、按品名分组的小计和金额合计。'
+```
+
+运行前需准备本地 Ollama 和已下载的 `qwen3-vl:8b`，确保可信的 `ollama.exe`、`sqlite3.exe` 与 `pandoc.exe` 在 PATH 内。编辑器需要 Python 自带的 IDLE/Tk 和 JupyterLab 4。PDF 另需支持 `KWPS.Application` 的 WPS 文字及 PyMuPDF。完整验收会多次启动真实软件，使用新建目录，保留测试输入、输出和 `results.json`。安装和使用第三方软件时请遵守各自的授权条款。
+
+- 模型根据目标和列名决定字段、筛选条件、计算、汇总和输出，再单独提出操作顺序。执行器检查每个操作的依赖和交付物集合。只接受内置操作，不执行模型提供的代码或命令。
+- SQLite 命令行在内存里选最新版本、筛选和排序。Python 独立复算每一行。编辑阶段在临时文件上探测 JupyterLab 可见编辑区和菜单，或使用实际 IDLE 编辑器的控件树和保存命令。读回不符时换一份草稿和另一个编辑器，保留已校验的数据。
+- Pandoc 转换已保存的草稿。需要 PDF 时，通过 WPS 的自动化接口对临时 Word 表格排版、保存、导出。逐字段检查 Word 或 HTML，检查 PDF 每页是否有文本及合并后的文字。PDF 文本匹配无法证明版面完美。所有文件通过检查后才发布目录。
+- 相同任务和列结构可在同一工作进程中复用计划，仍然重新计算数据。CLI 的 `--remember` 可单独授权跨进程保存扩展名与编辑器选择的哈希提示，不保存表格和指令。默认关闭。
+- 限制为 4 到 10 列、1 到 500 行、最多 64 KiB。字段名和内容使用简单中英文和数字。数值为最多 8 位的非负整数。按一个键取最高版本后匹配一个条件，可派生一个乘积，按一列数值排序，可按一列分组，输出明细和合计。需要明确写出列名、标题、排序方向与 Word 或 HTML 格式。CSV 为可选输出，PDF 需与 Word 同时请求。重复版本、缺失值、无匹配记录均阻断。复杂条件可能被误解，请复核返回的计划和文件。
+- 临时桌面隔离窗口，不隔离用户账户。WPS 使用独立 COM 实例，可能保留本地缓存、作者信息或最近使用记录。请勿输入凭证、运行不可信程序或使用敏感文档。
+
+The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
+
 ## Models and OCR
 
 - **默认本地**。短指令和精确字段名可以直接匹配。自由表达、未知表头对齐或视觉建议需要在 PATH 中安装 Ollama 并准备 `ollama pull qwen3-vl:8b`。若模型目录自定义，请把 `OLLAMA_MODELS` 传给 MCP 服务。FastDesk 按需启动独立的本地服务。
