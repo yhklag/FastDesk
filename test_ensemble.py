@@ -12,6 +12,185 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_lattice_and_thin_traces(self):
+        for paper, rule in ((241, 149), (91, 158)):
+            im = Image.new("L", (530, 200), paper)
+            for y in range(40, 161, 20):
+                im.paste(rule, (0, y, 530, y + 1))
+            for x in (38, 120, 203, 268):
+                im.paste(rule, (x, 40, x + 1, 161))
+            im.paste(11, (290, 70, 398, 71))
+            self.assertEqual(ensemble.lattice(im)[2:], (0, 38))
+            self.assertEqual(ensemble.strokes(im, 60, 80), [[290, 397]])
+            self.assertEqual(ensemble.strokes(im, 40, 60), [])
+            words = [(str(i + 1), 16, 50 + 20 * i) for i in range(6)] + [("Sample", 63, 70)]
+            with patch.object(ensemble, "ocr", return_value=words) as read:
+                cache = {}
+                rows = ensemble.read_grid(im, cache)
+                self.assertEqual([r["index"] for r in rows if r["traces"]], ["2"])
+                self.assertEqual(ensemble.read_grid(im, cache), rows)
+                read.assert_called_once()
+        self.assertIsNone(ensemble.lattice(Image.new("RGB", (600, 220), "gray")))
+
+    def test_rebind_row_from_independent_success(self):
+        selected = dict(row="7", delta=dict(percent=34))
+        steps = {"a": [dict(actions=["old label"], row_feedback=selected, written=True)], "b": []}
+        t = dict(
+            steps=steps,
+            errors={},
+            checks={"a": {"ok": True}},
+            objectives={"a": {"effect": "pick"}},
+            software={"a": "prior"},
+        )
+        with patch.object(ensemble.discovery, "decide", return_value={"lessons": {"a": "one row"}}):
+            skills = ensemble.learn(t)["skills"]
+        self.assertEqual(skills, [dict(rule="one row", origin="prior", binding="row")])
+        state = dict(
+            grid=[
+                dict(index="3", values=["Stone", "C22", "Ready"]),
+                dict(index="4", values=["Star", "C23", "Ready"]),
+            ],
+            items={"221": "row 3 Stone @20,180", "94": "row 4 Star @20,200"},
+        )
+        proposal = ensemble.row_analogy(state, "star", skills)
+        self.assertEqual(proposal["actions"], [["click", "94"]])
+        self.assertEqual(proposal["binding"], dict(origin="prior", row="4"))
+        self.assertIsNone(ensemble.row_analogy(state, "star", []))
+        for q in ("Ready", "C220", "Star Stone", "restart", ""):
+            self.assertIsNone(ensemble.row_analogy(state, q, skills))
+        state["items"]["229"] = "row 4 Other @20,205"
+        self.assertIsNone(ensemble.row_analogy(state, "star", skills))
+
+    def test_aligned_names_must_be_distinct(self):
+        labels = [(100 * j, y, 80, 18, f"{j}-{y}") for y in (10, 30, 50) for j in range(3)]
+        self.assertEqual(len(ensemble.aligned(labels, 400)), 3)
+        labels[-3] = (*labels[-3][:4], "0-10")
+        self.assertFalse(ensemble.aligned(labels, 400))
+
+    def test_archive_confirmation_is_local_and_scoped(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "inputs"
+            work = Path(d) / "delivery"
+            stagebench.make(Path(d), src, 3, 0)
+            shutil.copytree(src, work)
+            n = "exhibits.zip"
+            entry = "P22.txt"
+            steps = [{"actions": [entry]}, {"actions": ["Delete from archive"]}]
+            popup = ["1 object(s):", entry]
+
+            def ok(labels, action=steps):
+                return ensemble.scoped_member(work, n, action, labels, "remove " + entry)
+
+            self.assertTrue(ok(popup))
+            self.assertFalse(ok(popup + ["P23.txt"]))
+            self.assertFalse(ok(["2 object(s):", entry]))
+            self.assertFalse(ok(popup, [{"actions": ["P22.txt", "Delete file"]}]))
+            self.assertFalse(ok(["1 object(s):", "P23.txt"]))
+            self.assertFalse(ensemble.scoped_member(work, n, steps, popup, "other"))
+            (work / n).write_bytes(b"changed")
+            self.assertFalse(ok(popup))
+
+    def test_cross_file_exhibition_gate(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "inputs"
+            work = Path(d) / "delivery"
+            stagebench.make(Path(d), src, 3, 3)
+            shutil.copytree(src, work)
+            self.assertFalse(any(r["ok"] for r in stagebench.grade(src, work, 3).values()))
+            f = work / "manifest.csv"
+            f.write_bytes(b"\n".join(r for r in f.read_bytes().splitlines() if b"Withdrawn" not in r))
+            for payload in (b"", b"!"):
+                with zipfile.ZipFile(src / "exhibits.zip") as z, zipfile.ZipFile(
+                    work / "exhibits.zip", "w"
+                ) as out:
+                    for n in z.namelist():
+                        if n != "P55.txt":
+                            out.writestr(n, z.read(n) + payload)
+                checks = stagebench.grade(src, work, 3)
+                self.assertTrue(checks["manifest.csv"]["ok"])
+                self.assertEqual(checks["exhibits.zip"]["ok"], not payload)
+            f.write_bytes(b"\n".join(f.read_bytes().splitlines()[1:]))
+            self.assertFalse(stagebench.grade(src, work, 3)["manifest.csv"]["ok"])
+
+    def test_extra_metadata_does_not_override_catalog(self):
+        d = dict(
+            exe="test.exe", url="https://example.org/tool.zip", digest="a" * 64, version="1", desc="Tool"
+        )
+        with patch.object(ensemble, "catalog", side_effect=lambda *_: {"keep": {}}):
+            pool = ensemble.candidates(None, ["blocked"], dict(keep=d, blocked=d, other=d))
+            self.assertEqual(set(pool), {"keep", "other"})
+            self.assertEqual(pool["keep"], {})
+            for change in (dict(exe="../tool.exe"), dict(url="file:///bad"), dict(digest="***")):
+                with self.assertRaises(ValueError):
+                    ensemble.candidates(None, [], dict(other=d | change))
+
+    def test_motion_distinguishes_erased_from_shifted(self):
+        before = Image.new("L", (320, 114), 242)
+        before.paste(32, (67, 29, 120, 34))
+        before.paste(64, (96, 49, 150, 54))
+        cell = dict(x=15, y=32, height=20)
+        after = before.copy()
+        after.paste(220, (0, 22, 320, 42))
+        self.assertEqual(ensemble.row_motion(before, after, cell), "blank")
+        # A selection tint may suppress the column rules on the edited row.
+        for x in range(162, 320, 8):
+            before.paste(88, (x, 42, x + 1, 62))
+        after.paste(52, (96, 29, 150, 34))
+        self.assertEqual(ensemble.row_motion(before, after, cell), "unknown")
+        after.paste(241, (0, 42, 320, 62))
+        self.assertEqual(ensemble.row_motion(before, after, cell), "shifted")
+        self.assertEqual(ensemble.row_motion(before, before, cell), "unknown")
+        self.assertEqual(ensemble.row_motion(before, after, dict(cell, y=111)), "unknown")
+
+    def test_mirror_respects_stroke_bounds(self):
+        try:
+            import fitz
+        except ImportError:
+            self.skipTest("PyMuPDF optional")
+        self.assertTrue(fitz.open)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            out = Path(tmp) / "out"
+            stagebench.make(Path(tmp), src, 4, 2)
+            shutil.copytree(src, out)
+            original = (src / "board.svg").read_bytes()
+            for offset, correct in ((640, False), (641.89115, True)):
+                (out / "board.svg").write_bytes(
+                    original.replace(b"<g>", f'<g transform="translate({offset},0) scale(-1,1)">'.encode())
+                )
+                result = stagebench.grade(src, out, 4)
+                self.assertEqual(result["board.svg"]["ok"], correct)
+                self.assertFalse(result["shots.csv"]["ok"])
+
+    def test_import_is_not_an_edit(self):
+        v = dict(
+            items={"81": "Button 撤销 ‘导入’ @1860,48", "1": "ocr 文件(F) @22,18"}, view="editor", title="doc"
+        )
+        self.assertTrue(ensemble.fresh_import(v))
+        with patch.object(
+            ensemble.discovery, "decide", return_value=dict(actions=[["key", "ctrl+a"]])
+        ) as api:
+            ensemble.predict("doc", v, {"effect": "edit"}, [])
+            self.assertNotIn("1", api.call_args.args[1]["view"]["items"])
+        v["items"]["81"] = "Button Undo Normalize @1860,48"
+        self.assertFalse(ensemble.fresh_import(v))
+
+    def test_model_must_identify_selected_row(self):
+        state = dict(view="editor", title="grid", items={}, row_feedback={"row": "3"}, grid=[{"index": "3"}])
+        with patch.object(
+            ensemble.discovery, "decide", return_value={"row": "4", "shift": True, "key": "delete"}
+        ):
+            with self.assertRaisesRegex(ValueError, "Unconfirmed"):
+                ensemble.predict("foo", state, {"effect": "local edit"}, [])
+        with patch.object(
+            ensemble.discovery, "decide", return_value={"row": "3", "shift": True, "key": "ctrl+-"}
+        ):
+            choice = ensemble.predict("foo", state, {"effect": "local edit"}, [])
+        self.assertTrue(choice["shift"])
+        self.assertEqual(choice["actions"], [["key", "ctrl+-"]])
+
     def test_bands_and_local_change(self):
         im = Image.new("RGB", (420, 220), (83, 88, 91))
         edit = im.copy()

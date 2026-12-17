@@ -30,11 +30,11 @@ def private_desktop():
         raise RuntimeError("Not a private desktop")
 
 
-def launch(cache, root, info, source):
+def launch(cache, root, info, source, *, extract=None):
     private_desktop()
     if info["exe"].lower() in {str(p.info["name"]).lower() for p in psutil.process_iter(["name"])}:
         raise RuntimeError("Already running")
-    exe = discovery.materialize(cache, info, root)
+    exe = (extract or discovery.materialize)(cache, info, root)
     root.mkdir(exist_ok=True)
     home = root / "local"
     home.mkdir()
@@ -181,7 +181,7 @@ def render(proc, h):
         return Image.frombytes("RGB", (w, d), bmp.GetBitmapBits(True), "raw", "BGRX")
     finally:
         local.DeleteDC()
-        dc.DeleteDC()
+        # GetDC returns a borrowed DC. Only the compatible memory DC is ours to delete.
         gui.ReleaseDC(h, handle)
         gui.DeleteObject(bmp.GetHandle())
 

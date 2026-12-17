@@ -152,14 +152,20 @@ The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab
 仅在一次性 Windows x64 测试环境运行，先读 [安全说明](SECURITY.md)。要求 Python 3.13、.NET Framework 4.x、可信的 7z.exe、本地 Ollama 及 qwen3-vl:8b 模型。通过环境变量设置 DEEPSEEK_API_KEY。只使用本程序新生成的测试目录。准备命令根据模型提名下载校验值固定的便携版，运行命令只从缓存里选择。两者均会调用付费模型。去掉两个操作开关可以只看提名。运行前审核来源和软件条款，缓存中的任何合格包都可能被启动。
 
 ```powershell
-python -m pip install -r requirements-vision.txt soundfile mido
+python -m pip install -r requirements-vision.txt soundfile mido pymupdf
 python -B stagebench.py lab-cache trial-a --task 0 --prepare-portable
 python -B stagebench.py lab-cache trial-a --task 0 --run-portable --mode parallel --seed 5
 python -B stagebench.py lab-cache trial-c --task 2 --exclude-trial trial-a --prepare-portable
 python -B stagebench.py lab-cache trial-c --task 2 --exclude-trial trial-a --learn-from trial-a --run-portable --seed 7
 ```
 
-题目 0 检查视频片段、轨道、起点、媒体引用和整段音频的倒序误差。题目 1 检查 MIDI 乐器声部和经过效果处理的录音。题目 2 检查舞台提示次序和另一文档的条件编辑。程序可能停在许可页、打不开工程或无法操作自绘控件。只把两个文件都通过检查的任务计为成功。经验仅来自已验收、写入且未出错的文件。相同目标和候选目录下，允许重新匹配成功时的菜单文字。不同任务只能参考模型提炼的规则。引用经验不保证提速，输出始终需要独立核验。
+题目 0 检查视频片段、轨道、起点、媒体引用和整段音频的倒序误差。题目 1 检查 MIDI 乐器声部和经过效果处理的录音。题目 2 检查舞台提示次序和另一文档的条件编辑。程序可能停在许可页、打不开工程或无法操作自绘控件。只把两个文件都通过检查的任务计为成功。经验仅来自已验收、写入且未出错的文件。相同目标和候选目录下，允许重新匹配成功时的菜单文字。换任务后可以参考提炼的经验。经验证的选行方法只对新界面的唯一行值提出选择建议，重新读取行号和选区反馈，禁止沿用旧坐标。引用经验不保证提速，输出始终需要独立核验。
+
+题目 3 要求报名表和压缩包的内容一致，同时核对表头、行顺序和保留条目的字节。题目 4 根据矢量图内的标牌编辑分镜清单，并对图形做水平镜像，使用 PyMuPDF 复核渲染结果。测试夹具为程序生成的公开格式示例。模型能读到界面标签、识别结果、网格与局部变化。对于小型可打印文本还可读取原始预览。SVG 源码不作为这道题的文本预览。
+
+对网格，执行器从分隔线、数字行号和文字列推断相对位置，检查右侧笔迹与相邻行的对应关系。目标行高亮后才交给模型判断下一步。表格快捷键操作后，比较原行与下方行的像素，判断内容上移还是仅被清空。空白、重复行、最后一行和低对比度画布仍可能无法确认。音乐实验只按音符和录音验收，编辑器可能同时清掉目标轨名及音色设置。请保留原件。
+
+可选 `--catalog reviewed.json` 用于补充审核过的便携发行包元数据。提名、准备和执行时均使用同一份 JSON。对象的键是小写包名，值含 `desc`、`exe`、`url`、`version`、`digest`，分别为描述、单个 EXE 文件名、HTTPS 下载链接、版本号与完整 SHA-256 小写十六进制校验值。新增条目只供选择，不指定使用哪款软件。核实发布者、来源与校验值，避免把模型返回的 URL 直接拿来运行。补充条目不会覆盖已有候选。选择失败的程序可在下一轮通过 `--exclude-trial` 排除，切勿把人工筛选或已缓存条件下的成绩当作全自动首次发现的成绩。
 
 比较时固定缓存、题目和种子，换用全新输出目录，交叉切换 `--mode serial` 与 `--mode parallel`，以及是否提供 `--learn-from`。保持 `--exclude-trial` 一致。每次从历史轨迹提炼经验可能略有差异。严格对照可直接向 `stagebench.trial` 传入同一份 `ensemble.learn` 结果。串行模式顺序启动程序、识别窗口、规划并执行。两种模式都可并行预热模型和编译控件桥。日志 `trace.json` 中的 `total_ms` 包括私有模型服务和程序启动、探索、编辑和停止模型服务。`summary.json` 中的 `wall_ms` 还计入桌面创建、评分和回收。都不计首次下载、夹具生成和历史经验提炼。
 

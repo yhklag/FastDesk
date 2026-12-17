@@ -320,6 +320,8 @@ def materialize(root, info, target):
             if expected:raise ValueError("Missing package member")
         else:z.extractall(target)
     hits = list(target.rglob(info["exe"]))
+    if len(hits)>1 and info.get("root_shortcut") and (target/info["exe"]) in hits:
+        hits=[target/info["exe"]]
     if not hits and info.get("version"):
         # Some desktop ZIPs append the manifest version to the shortcut name.
         match = (
