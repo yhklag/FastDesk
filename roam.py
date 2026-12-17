@@ -84,7 +84,7 @@ def handles(proc):
                 and pid(h) == proc.pid
                 and gui.IsWindowEnabled(h)
                 and not gui.IsIconic(h)
-                and gui.GetClassName(h) not in ("tooltips_class32", "IME")
+                and gui.GetClassName(h) not in ("tooltips_class32", "IME", "Shell_InputSwitchTopLevelWindow")
             ):
                 x, y, r, b = gui.GetWindowRect(h)
                 if r - x > 90 and b - y > 48:

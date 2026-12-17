@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -94,6 +95,26 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "401"):
                 discovery.decide("prompt", {}, attempts)
         self.assertEqual(attempts, ["action"])
+
+    def test_input_switcher_is_not_the_document(self):
+        # Windows can host an input method flyout in the same PID as the editor.
+        def visit(callback, arg):
+            for h in (1, 2):
+                callback(h, arg)
+
+        with (
+            patch.object(roam, "pid", return_value=10),
+            patch.multiple(
+                roam.gui,
+                EnumWindows=visit,
+                IsWindowVisible=lambda h: True,
+                IsWindowEnabled=lambda h: True,
+                IsIconic=lambda h: False,
+                GetClassName=lambda h: "Shell_InputSwitchTopLevelWindow" if h == 1 else "Editor",
+                GetWindowRect=lambda h: (0, 0, 640, 480),
+            ),
+        ):
+            self.assertEqual(roam.handles(SimpleNamespace(pid=10)), [2])
 
     def test_menu_scope(self):
         self.assertTrue(roam.permitted("File > Save As"))
