@@ -143,6 +143,27 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 摄影图层和逐帧动画实验
+
+[studio.py](studio.py) 接收最终目标、两份交付副本、候选目录和可选经验。[canvasbench.py](canvasbench.py) 负责出题与验收。题目一要求两张照片之间的方向和明暗关系决定图层及校样的编辑结果。题目二排除首题实际使用的程序，要求动画与海报按对方的画面方向完成编辑。每次新建私有桌面，使用公开照片和实拍视频的不同取样。仅建议在一次性 Windows 测试环境运行，先读 [安全说明](SECURITY.md)。
+
+- 按描述和压缩包大小选择便携版原生程序。候选限于固定目录的创作软件和带校验值的便携 ZIP。一个安装包条目另有校验值固定的官方 ZIP。第一次准备缓存会访问网络，之后以现有缓存为候选池。
+- 记录每次编辑前后的画面和特征。利用局部纹理、亮度、宽高和变换相关性判断条件与变化。通过控件树、传统辅助功能接口、原生菜单和文字识别找控件。自绘菜单按可用项的屏幕矩形核对文字和高亮位置。工具栏移动、窗口切换和错误子菜单都有受限的重定位或回退逻辑。
+- 只提取整题验收成功的操作。换软件时重新选程序和控件。对曾引用的经验，另验实际视觉变化是否同类。普通内容变化不算迁移。程序使用并发启动，界面输入始终排队执行。串行和并行的差别在于是否让模型请求与菜单探索或另一窗口的操作重叠。
+- 这是独立实验，未接管默认 MCP。它能探索受限界面，尚不具备开放场景语义理解、任意多轨剪辑或任意应用控制能力。可见画面与实际文件可能不同，必须检查输出。程序、素材和模型选择变化都会影响复现。
+
+在 Windows x64 上准备 Python 3.13、.NET Framework 4.x 与环境变量 `DEEPSEEK_API_KEY`。下列命令将启动第三方软件并调用付费模型。
+
+```powershell
+python -m pip install -r requirements-vision.txt scikit-image==0.25.2
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B canvasbench.py autolab-studio-run autolab-studio-cache --seed 0 --run-portable
+```
+
+成功走完共 13 次。首次自适应执行后，换软件首做、原题换素材、换软件后再换素材各做四次。每组交叉比较有无经验及串并行。没有通过验收的经验来源时中止后续对照。检查 `results.json` 和每次的 `trace.json` 中的输入摘要、版本、实际经验、步骤及错误。图层与各帧像素须完全一致，逐帧时长也须保留。灰度照片须三通道一致，平均绝对误差小于 3。
+
+`total_ms` 从选型到本地文件验收，不计下载、准备题目和回收桌面。`wall_ms` 另计桌面与素材准备及回收。`overlap_ms` 为模型请求与界面探索或输入的重叠时间，`cross_ms` 仅计不同窗口的控件规划与输入重叠。两项都含等待时间。`verified` 需要匹配前后视觉变换且整题通过，须再区分来源和目标是否为不同软件。
+
 ## 跨软件素材编辑实验
 
 [relay.py](relay.py) 根据最终目标、两份合成交付副本和可选的成功经验决定软件与操作。[relaybench.py](relaybench.py) 单独出题并从磁盘验收音频采样、图像方向和像素。只在一次性 Windows 测试环境运行。它会下载并启动第三方程序、调用付费模型，务必先读 [安全说明](SECURITY.md)。

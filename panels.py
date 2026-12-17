@@ -31,6 +31,7 @@ def build(folder):
             "/codepage:65001",
             "/out:" + str(exe),
             "/r:System.Web.Extensions.dll",
+            "/r:Accessibility.dll",
             *refs,
             Path(__file__).with_name("Panel.cs"),
         ],

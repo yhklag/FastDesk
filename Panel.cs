@@ -76,6 +76,45 @@ class Panel {
         return new {ok=true};
     }
 
+    [System.Runtime.InteropServices.DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr hwnd,uint id,ref Guid iid,
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Interface)] out Accessibility.IAccessible acc);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    static object Legacy(IntPtr hwnd,int pid,string[] p) {
+        int owner;
+        GetWindowThreadProcessId(hwnd,out owner);
+        if (pid!=owner) throw new InvalidOperationException("Wrong process");
+        var iid=typeof(Accessibility.IAccessible).GUID;
+        Accessibility.IAccessible view;
+        if (AccessibleObjectFromWindow(hwnd,0xfffffffc,ref iid,out view)!=0)
+            throw new InvalidOperationException("No accessible toolbar");
+        var result=new List<object>();
+        int count=Math.Min(view.accChildCount,160);
+        for (int i=1;i<=count;i++) {
+            try {
+                object child=i;
+                var node=view.get_accChild(child) as Accessibility.IAccessible;
+                if (node==null) node=view;
+                else child=0;
+                string name=node.get_accName(child);
+                int state=Convert.ToInt32(node.get_accState(child));
+                int role=Convert.ToInt32(node.get_accRole(child));
+                int x,y,w,h;
+                node.accLocation(out x,out y,out w,out h,child);
+                if (w<=0 || h<=0 || (state&0x8000)!=0 || String.IsNullOrEmpty(name)) continue;
+                string kind=role==12?"MenuItem":"Button";
+                if (p.Length==5 && (state&1)==0 && i==int.Parse(p[3]) &&
+                    name==Encoding.UTF8.GetString(Convert.FromBase64String(p[4]))) {
+                    node.accDoDefaultAction(child);
+                    return new {ok=true};
+                }
+                result.Add(new {name,kind,role,enabled=(state&1)==0,id=i,box=new int[]{x,y,w,h}});
+            } catch(System.Runtime.InteropServices.COMException) { }
+        }
+        return new {rows=result};
+    }
+
     [MTAThread] static void Main() {
         Console.OutputEncoding = new UTF8Encoding(false);
         string line;
@@ -83,6 +122,10 @@ class Panel {
             try {
                 var p = line.Split(' ');
                 int pid=int.Parse(p[1]);
+                if (p.Length>=3 && p[2]=="legacy") {
+                    Console.WriteLine(json.Serialize(Legacy(new IntPtr(long.Parse(p[0])),pid,p)));
+                    continue;
+                }
                 var rows=Read(new IntPtr(long.Parse(p[0])),pid);
                 string signature=Convert.ToBase64String(System.Security.Cryptography.SHA256.Create().ComputeHash(
                     Encoding.UTF8.GetBytes(json.Serialize(rows))));

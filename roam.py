@@ -35,6 +35,7 @@ def launch(cache, root, info, source):
     if info["exe"].lower() in {str(p.info["name"]).lower() for p in psutil.process_iter(["name"])}:
         raise RuntimeError("Already running")
     exe = discovery.materialize(cache, info, root)
+    root.mkdir(exist_ok=True)
     home = root / "local"
     home.mkdir()
     for name in ("Desktop", "Documents", "Pictures", "Downloads"):
@@ -60,6 +61,11 @@ def launch(cache, root, info, source):
         LANG="en_US.UTF-8",
         QT_OPENGL="software",
     )
+    if info.get("canvas"):
+        env["PYTHONDONTWRITEBYTECODE"]="1"
+        env["PYTHONPYCACHEPREFIX"]=str(home / "pycache")
+        env["QT_ACCESSIBILITY"]="1"
+        env["QT_QUICK_BACKEND"]="software"
     return subprocess.Popen(
         [exe, source],
         env=env,

@@ -288,11 +288,15 @@ def materialize(root, info, target):
         raise ValueError("Unverified release")
     if not archive.exists():
         archive.write_bytes(data)
-    target.mkdir()
+    reuse=info.get("prepared") and info.get("assets")
+    if reuse:
+        target=root/info["digest"]
+    existing=reuse and target.is_dir()
+    if not existing:target.mkdir()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         if (
             len(z.infolist()) > 6000
-            or sum(f.file_size for f in z.infolist()) > (640 if limit == 192 << 20 else 320) << 20
+            or sum(f.file_size for f in z.infolist()) > (640 if limit in (192 << 20, 260 << 20) else 320) << 20
         ):
             raise ValueError("Size limit")
         for f in z.infolist():
@@ -305,7 +309,16 @@ def materialize(root, info, target):
                 or (f.external_attr >> 16) & 0o170000 == 0o120000
             ):
                 raise ValueError("Unsafe path")
-        z.extractall(target)
+        if existing:
+            if target.is_symlink() or target.is_junction():raise ValueError("Changed package folder")
+            expected={target/f.filename:f for f in z.infolist() if not f.is_dir()}
+            for p in target.rglob("*"):
+                if p.is_symlink() or p.is_junction():raise ValueError("Changed package member")
+                if p.is_file():
+                    f=expected.pop(p,None)
+                    if not f or p.stat().st_size!=f.file_size or p.read_bytes()!=z.read(f):raise ValueError("Changed package member")
+            if expected:raise ValueError("Missing package member")
+        else:z.extractall(target)
     hits = list(target.rglob(info["exe"]))
     if not hits and info.get("version"):
         # Some desktop ZIPs append the manifest version to the shortcut name.
