@@ -120,6 +120,79 @@ class UIProbe {
         return json.Serialize(rows);
     }
 
+    // Only the explicit reconciliation mode inspects tables. Never select cells or scroll.
+    static string Table(string command) {
+        var window = Check();
+        var all = window.FindAll(TreeScope.Descendants, new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataGrid),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Table),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+            new PropertyCondition(AutomationElement.IsPasswordProperty, true)));
+        if (all.Count > 400) throw new InvalidOperationException("Too many controls");
+        var indices = command == "?" ? null : json.Deserialize<int[]>(command);
+        if (indices != null && (indices.Length != 2 || indices[0] == indices[1]))
+            throw new InvalidOperationException("Expected two distinct columns");
+        var results = new List<object>();
+        foreach (AutomationElement item in all) {
+            var info = item.Current;
+            if (info.IsOffscreen || info.BoundingRectangle.IsEmpty) continue;
+            if (info.IsPassword || info.ProcessId != pid) throw new InvalidOperationException("Unsafe view");
+            string[] labels;
+            int count;
+            string[][] cells = null;
+            GridPattern grid = null;
+            if (info.ControlType == ControlType.Text) {
+                string text = info.Name ?? "";
+                if (!text.Contains("\t") || !text.Contains("\n")) continue;
+                if (text.Length > 32768) throw new InvalidOperationException("Table text too long");
+                string[] lines = text.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+                if (lines.Length < 2) continue;
+                labels = lines[0].Split('\t');
+                count = lines.Length - 1;
+                cells = new string[count][];
+                for (int i=0; i<count; i++) {
+                    cells[i] = lines[i+1].Split('\t');
+                    if (cells[i].Length != labels.Length) throw new InvalidOperationException("Ragged text table");
+                }
+            } else {
+                object gp, tp;
+                if (!item.TryGetCurrentPattern(GridPattern.Pattern, out gp) ||
+                    !item.TryGetCurrentPattern(TablePattern.Pattern, out tp))
+                    throw new InvalidOperationException("Grid lacks row or header information");
+                grid = (GridPattern)gp;
+                var headers = ((TablePattern)tp).Current.GetColumnHeaders();
+                count = grid.Current.RowCount;
+                if (headers.Length != grid.Current.ColumnCount)
+                    throw new InvalidOperationException("Column count changed");
+                labels = Array.ConvertAll(headers, h => h.Current.Name);
+            }
+            if (labels.Length < 2 || labels.Length > 32 || count < 1 || count > 128)
+                throw new InvalidOperationException("Table size outside limits");
+            var rows = new List<string[]>();
+            if (indices != null) {
+                for (int r=0; r<count; r++) {
+                    var row = new string[2];
+                    for (int j=0; j<2; j++) {
+                        int col = indices[j];
+                        if (grid == null) row[j] = cells[r][col];
+                        else {
+                            var cell = grid.GetItem(r,col).Current;
+                            if (cell.IsPassword || cell.ProcessId != pid || cell.IsOffscreen)
+                                throw new InvalidOperationException("Cell unavailable");
+                            row[j] = cell.Name;
+                        }
+                        if (row[j] == null || row[j].Length > 128)
+                            throw new InvalidOperationException("Cell too long");
+                    }
+                    rows.Add(row);
+                }
+            }
+            results.Add(new {kind=grid==null ? "tsv" : "grid", labels, count, rows});
+        }
+        Check();
+        return json.Serialize(results);
+    }
+
     [MTAThread]
     static void Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -127,6 +200,14 @@ class UIProbe {
         pid = int.Parse(args[1]);
         foreground = new IntPtr(long.Parse(args[2]));
         try {
+            if (args.Length == 4 && args[3] == "table") {
+                string cmd = "?";
+                while (cmd != null) {
+                    Console.WriteLine(Table(cmd));
+                    cmd = Console.ReadLine();
+                }
+                return;
+            }
             string last = Read();
             while (true) {
                 Console.WriteLine(last);

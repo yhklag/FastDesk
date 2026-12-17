@@ -3,6 +3,7 @@ import ctypes
 import time
 
 import win32gui as gui
+import win32process
 
 from desktop import select_windows, static_labels
 
@@ -54,10 +55,43 @@ def send(handle, msg, count=0, address=0):
     return result
 
 
-def read_value(handle):
-    buf = ctypes.create_unicode_buffer(1024)
+def read_value(handle, capacity=1024):
+    buf = ctypes.create_unicode_buffer(capacity)
     send(handle, 0x000D, len(buf), ctypes.addressof(buf))  # WM_GETTEXT
     return buf.value
+
+
+def editor_text(window):
+    """Fallback for one visible native document editor when UIA exposes no table."""
+    window.check()
+    candidates = []
+
+    def collect(handle, _):
+        if not gui.IsWindowVisible(handle) or not gui.IsWindowEnabled(handle):
+            return
+        cls = gui.GetClassName(handle).lower()
+        if cls not in ("scintilla", "edit", "richedit20w", "richedit50w"):
+            return
+        style = gui.GetWindowLong(handle, -16)
+        if cls != "scintilla" and style & 0x20:
+            raise RuntimeError("Sensitive editor")
+        if cls == "scintilla" or style & 4:  # ES_MULTILINE
+            candidates.append(handle)
+
+    gui.EnumChildWindows(window.hwnd, collect, None)
+    if len(candidates) != 1 or not gui.IsWindowEnabled(window.hwnd):
+        raise RuntimeError("Expected one accessible table or visible multiline editor")
+    handle = candidates[0]
+    if win32process.GetWindowThreadProcessId(handle)[1] != window.identity[1]:
+        raise RuntimeError("Foreign editor")
+    size = send(handle, 0x000E, 0, 0)  # WM_GETTEXTLENGTH
+    if not 1 <= size <= 32768:
+        raise RuntimeError("Editor size outside limits")
+    text = read_value(handle, size+1)
+    if len(text.encode("utf-16-le")) != size*2 or not gui.IsChild(window.hwnd, handle):
+        raise RuntimeError("Incomplete editor text")
+    window.check()
+    return text
 
 
 class Window:

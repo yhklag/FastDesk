@@ -1,4 +1,4 @@
-"""Plan a bounded read-only task over explicitly selected one-record windows."""
+"""Plan bounded read-only tasks over explicitly selected Windows applications."""
 import asyncio
 import hashlib
 import re
@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 import adaptive
+import experience
 import native
 import planner
 import scout
@@ -235,7 +236,39 @@ def learn(aliases, records, goals, key):
     return learned
 
 
-async def run(runner, instruction, windows):
+def locate_plan(instruction):
+    match = re.fullmatch(r"(?:请|帮我)?(?:依次|分别|逐个)(?:找出|查找|找到|定位)(.+?)[。.]?", instruction.strip())
+    if not match:
+        return None
+    goals = [n.strip() for n in re.split(r"[,，、]|以及|和", match[1])]
+    if (not 2 <= len(goals) <= 6 or len(set(goals)) != len(goals)
+            or any(not LABEL.fullmatch(n) or scout.RISK.search(n) for n in goals)):
+        raise Stop("请明确列出二至六个不同的非敏感标题")
+    return {"op": "locate", "fields": goals}
+
+
+async def locate_many(runner, window, goals, report, memory):
+    result, routes = {}, {}
+    async with scout.session(runner, window) as observe:
+        for index, goal in enumerate(goals):
+            data, keep = await scout.locate(runner, observe, window.app, window.title, goal, memory,
+                                            resume=index > 0)
+            report["steps"].append({"action": "find", "goal": goal, "path": data["actions"],
+                                    "had_hints": data["had_hints"]})
+            if data["status"] != "found":
+                raise Stop("未找到全部目标，未保存本次路径")
+            result[goal] = data["reads"][0]
+            routes[goal] = keep
+            report["evidence"].append({"window": 1, "goal": goal, "observed": result[goal]})
+    for goal, keep in routes.items():
+        scout.remember_route(runner, memory, window.app, window.title, goal, keep)
+    memory.save()
+    report.update(status="read", result=result)
+
+
+async def run(runner, instruction, windows, remember=False):
+    import reconcile
+
     start = time.perf_counter()
     steps, evidence = [], []
     model_calls = 0
@@ -249,8 +282,20 @@ async def run(runner, instruction, windows):
 
     report = {"status": "blocked", "steps": steps, "evidence": evidence}
     try:
-        check_request(instruction, len(windows))
+        if not 1 <= len(instruction.strip()) <= 240 or UNSAFE.search(instruction):
+            raise Stop("仅支持非敏感只读任务，不能写入或外发")
+        special = reconcile.parse(instruction)
+        predicate = None if special else reconcile.condition(instruction)
+        if special or predicate:
+            if len(windows) != 2:
+                raise Stop("多行对账需要两个不同来源")
+        else:
+            check_request(instruction, len(windows))
+            special = locate_plan(instruction)
+            if special and len(windows) != 1:
+                raise Stop("依次查找需要一个指定窗口")
         async with runner.lock, asyncio.timeout(42), AsyncExitStack() as stack:
+            memory = experience.Hints(remember)
             pinned = []
             for spec in windows:
                 window = native.Window({"app": spec.app, "title": spec.title})
@@ -259,6 +304,17 @@ async def run(runner, instruction, windows):
                 if any(w.identity == window.identity for w in pinned):
                     raise Stop("两个来源不能是同一个窗口")
                 pinned.append(window)
+            if predicate:
+                proposal = await infer(reconcile.INTENT, instruction)
+                special = reconcile.verify_intent(instruction, predicate, proposal)
+                report["intent_provider"] = "local"
+            if special:
+                report.update(plan=special, plan_basis="model" if predicate else "rule")
+                if special["op"] == "reconcile":
+                    await reconcile.run(runner, stack, pinned, special, report, memory, infer)
+                else:
+                    await locate_many(runner, pinned[0], special["fields"], report, memory)
+                return report
             provider = planner.intent_provider()
             signature = (hashlib.sha256(instruction.encode()).digest(), len(windows), provider)
             intent = runner.plans.get(signature)
@@ -297,7 +353,7 @@ async def run(runner, instruction, windows):
 
                 spec = windows[i]
                 route = spec.app, spec.title, tuple(goals)
-                hints = runner.hints.get(route, set())
+                hints = runner.hints.get(route, set()) | memory.get("route", *goals)
                 data, keep = await scout.search(observe, " ".join(goals), hints, reader=reader)
                 steps.append({"action": "find", "window": i+1, "path": data["actions"],
                               "had_hints": bool(hints)})
@@ -336,9 +392,12 @@ async def run(runner, instruction, windows):
                 if route not in runner.hints and len(runner.hints) >= 32:
                     runner.hints.pop(next(iter(runner.hints)))
                 runner.hints[route] = keep
+                memory.put(("route", *goals), [experience.token(*item) for item in keep])
+            memory.save()
             report.update(status=status, result=output, learned=learned)
-    except (RuntimeError, TimeoutError, ValueError) as error:
+    except (RuntimeError, TimeoutError, ValueError, OSError) as error:
         report["reason"] = str(error) or "任务超时"
-    report["model_calls"] = model_calls
-    report["elapsed_ms"] = round(1000*(time.perf_counter()-start), 2)
+    finally:
+        report["model_calls"] = model_calls
+        report["elapsed_ms"] = round(1000*(time.perf_counter()-start), 2)
     return report

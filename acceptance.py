@@ -23,10 +23,12 @@ def server_parameters():
 
 
 @asynccontextmanager
-async def demo_client():
+async def demo_client(memory_dir=None):
     if adaptive.target("inventory") != {"url": "demo", "buttons": ["查询", "生成预览"]}:
         raise RuntimeError("Demo page changed")
     server = server_parameters()
+    if memory_dir is not None:
+        server.env["FASTDESK_MEMORY_DIR"] = str(memory_dir)
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
 

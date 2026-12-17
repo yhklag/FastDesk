@@ -11,6 +11,7 @@ from pathlib import Path
 import win32api
 import win32gui as gui
 
+import experience
 import native
 import web
 
@@ -31,11 +32,12 @@ def compile_probe(runner):
 
 
 @asynccontextmanager
-async def session(runner, window):
+async def session(runner, window, *, table=False):
     exe = compile_probe(runner)
     foreground = gui.GetForegroundWindow()
     proc = await asyncio.create_subprocess_exec(
-        exe, *map(str, (*window.identity, foreground)), stdin=asyncio.subprocess.PIPE,
+        exe, *map(str, (*window.identity, foreground)), *(["table"] if table else []),
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, limit=512000, creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         async def observe(command=None):
@@ -75,8 +77,10 @@ def match(rows, goal):
         if row["kind"] != "Text":
             continue
         pieces = re.split(r"[：:]", row["name"], maxsplit=1)
-        if pieces[0].strip().casefold() == goal.casefold():
-            found.append(pieces[-1].strip())
+        heading = pieces[0].strip()
+        plain = re.sub(r"[\(（]&?[A-Za-z][\)）]$", "", heading).strip()
+        if goal.casefold() in (heading.casefold(), plain.casefold()):
+            found.append(pieces[-1].strip() or heading)
     if len(found) > 1:
         raise RuntimeError("Ambiguous goal on current page")
     if not found:
@@ -103,7 +107,8 @@ def choose(rows, goal, visited, hints):
             continue
         # Prefer a previous hit, then descend into the newly visible branch.
         overlap = len(set(goal.casefold()) & set(name.casefold()))
-        priority = (name.casefold() == goal.casefold(), key in hints, kind == "TreeItem", verb == "e",
+        preferred = key in hints or (bool(hints) and experience.token(*key) in hints)
+        priority = (name.casefold() == goal.casefold(), preferred, kind == "TreeItem", verb == "e",
                     ("e", row["id"]) not in visited, overlap, -i)
         options.append((priority, verb, i))
     if options:
@@ -111,14 +116,19 @@ def choose(rows, goal, visited, hints):
         return verb, index
 
 
-async def search(observe, goal, hints, *, reader=None):
-    rows = await observe()
+async def search(observe, goal, hints, *, reader=None, resume=False):
+    rows = await observe("?") if resume else await observe()
     actions, visited = [], set()
     while True:
         value = await reader(rows) if reader else match(rows, goal)
         if value is not None:
-            await asyncio.sleep(0.04)
-            fresh = await observe("?")
+            # A confirmed selection already has two identical post-action snapshots.
+            # Re-read after a custom reader, which may have awaited model inference.
+            if actions and reader is None:
+                fresh = after
+            else:
+                await asyncio.sleep(0.04)
+                fresh = await observe("?")
             if rows != fresh or (not reader and value != match(fresh, goal)):
                 raise RuntimeError("Readback changed during verification")
             keep = {(r["kind"], r["name"]) for r in rows if r["selected"] or
@@ -147,7 +157,23 @@ async def search(observe, goal, hints, *, reader=None):
             after = current
 
 
-async def find(runner, app, title, goal, pid=None):
+async def locate(runner, observe, app, title, goal, memory, *, resume=False):
+    hints = runner.hints.get((app, title, goal), set()) | memory.get("route", goal)
+    data, keep = await search(observe, goal, hints, resume=resume)
+    data["had_hints"] = bool(hints)
+    return data, keep
+
+
+def remember_route(runner, memory, app, title, goal, keep):
+    if keep:
+        key = app, title, goal
+        if key not in runner.hints and len(runner.hints) >= 32:
+            runner.hints.pop(next(iter(runner.hints)))
+        runner.hints[key] = keep
+        memory.put(("route", goal), [experience.token(*item) for item in keep])
+
+
+async def find(runner, app, title, goal, pid=None, remember=False):
     goal = goal.strip()
     if not 1 <= len(goal) <= 100 or RISK.search(goal) or any(ord(c) < 32 for c in goal):
         raise ValueError("Expected a non-sensitive label to find")
@@ -156,14 +182,11 @@ async def find(runner, app, title, goal, pid=None):
         window = native.Window({"app": app, "title": title})
         if pid is not None and window.identity[1] != pid:
             raise RuntimeError("Process does not match")
-        key = app, title, goal
-        hints = runner.hints.get(key, set())
+        memory = experience.Hints(remember)
         async with session(runner, window) as observe:
-            data, keep = await search(observe, goal, hints)
+            data, keep = await locate(runner, observe, app, title, goal, memory)
+        remember_route(runner, memory, app, title, goal, keep)
         if keep:
-            if len(runner.hints) >= 32:
-                runner.hints.pop(next(iter(runner.hints)))
-            runner.hints[key] = keep
-        data["had_hints"] = bool(hints)
+            memory.save()
         data["elapsed_ms"] = round(1000 * (time.perf_counter() - start), 2)
         return data
