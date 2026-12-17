@@ -830,6 +830,38 @@ def resolve(goal, frames, log):
     raise ValueError("Conditions not resolved")
 
 
+def directed_command(item, intent, actions):
+    """Resolve a generic rotation only when a unique sibling states the requested quarter-turn."""
+    prefix, _, label = item[0].rpartition(" > ")
+    if not re.fullmatch(r"(?i)(?:rotation|rotate|旋转)[. …]*", label):
+        return item
+    if not re.search(r"(?<!\d)90(?!\d)|九十|quarter.turn", intent, re.I):
+        return item
+    if re.search(r"(?<!\d)(?:180|270)(?!\d)|-90", intent):
+        return item
+    right = r"(?i)顺时针|向右|(?<![a-z])clockwise|\bcw\b|\bright\b"
+    left = r"(?i)逆时针|向左|counter[ -]?clockwise|anti[ -]?clockwise|\bccw\b|\bleft\b"
+
+    def direction(text):
+        if re.search(left, text):
+            return -1
+        if re.search(right, text):
+            return 1
+        return 0
+
+    want = direction(intent)
+    if not want or (re.search("逆时针", intent) and re.search("顺时针", intent)):
+        return item
+    hits = []
+    for candidate in actions.values():
+        group, _, name = candidate[0].rpartition(" > ")
+        if group != prefix or not re.search(r"(?i)rotat|旋转|左转|右转", name):
+            continue
+        if direction(name) == want and all(v == "90" for v in re.findall(r"[-+]?\d+", name)):
+            hits.append(candidate)
+    return hits[0] if len(hits) == 1 else item
+
+
 def bind(n, actions, idea, memory, log, app, feedback=None):
     effects = idea["effects"][n]
     controls = {k: v[0] for k, v in actions.items()}
@@ -862,7 +894,10 @@ def bind(n, actions, idea, memory, log, app, feedback=None):
                 if relay.persist(item[0]) or not 0 <= int(i) < len(effects):
                     raise ValueError("Invalid step")
                 ref = skills[int(j)] if j != None and 0 <= int(j) < len(skills) else None
-                steps.append((item, effects[int(i)], ref))
+                direct = directed_command(item, effects[int(i)], actions)
+                if direct != item:
+                    log["events"].append(dict(kind="disambiguate", name=n, proposed=item[0], chosen=direct[0]))
+                steps.append((direct, effects[int(i)], ref))
             if not 0 < len(steps) <= 7 or set(
                 v[1] for v in steps if not v[0][0].startswith("Tree > ")
             ) != set(effects):
@@ -1080,9 +1115,22 @@ def overwrite(rows, expected):
     return False
 
 
+def confirm_bound_copy(rows, path, bound):
+    if not bound or path.parent.name != "delivery" or path.is_symlink() or not path.is_file():
+        return False
+    if path.stat().st_nlink != 1 or path.resolve().parent != path.parent.resolve():
+        return False
+    texts = [r["name"].strip() for r in rows if r["kind"] == "Text" and r["name"].strip()]
+    return len(texts) == 1 and bool(re.fullmatch(
+        re.escape(path.name) + r"\s*(?:已存在[。.]\s*要替换它吗[?？]|already exists\.\s*Do you want to replace it\?)",
+        texts[0], re.I,
+    ))
+
+
 def handle(app, before, bridge, log, out, intent, save):
     n, p, h = app
     seen = set()
+    bound_copy = False
     for i in range(4):
         time.sleep(0.18 if i == 0 else 0.25)
         ws = [w for w in family(p) if w not in before and w not in seen and w != h and w in roam.handles(p)]
@@ -1101,6 +1149,7 @@ def handle(app, before, bridge, log, out, intent, save):
             if not save:
                 raise ValueError("Unexpected path")
             relay.dialog(p, w, out / "delivery" / n, bridge, log)
+            bound_copy = log["events"][-1].get("action") == "save copy"
             continue
         rows = bridge.call(w)["rows"]
         labels = {
@@ -1135,7 +1184,8 @@ def handle(app, before, bridge, log, out, intent, save):
             title + " " + " ".join(brief.values()),
         ):
             raise ValueError("Unsafe prompt")
-        if save and overwrite(rows, out / "delivery" / n):
+        expected = out / "delivery" / n
+        if save and (overwrite(rows, expected) or confirm_bound_copy(rows, expected, bound_copy)):
             event["target_verified"] = True
             choices = [
                 k
@@ -1147,16 +1197,7 @@ def handle(app, before, bridge, log, out, intent, save):
             command = dict(select=[], confirm=choices[0])
         elif not any(r["kind"] != "Button" for r in labels.values()):
             raise ValueError("Unidentified prompt")
-        elif (
-            save
-            and re.search("(?i)replace|overwrite|覆盖|替换", title + " " + " ".join(brief.values()))
-            and not any(
-                r["kind"] == "Text"
-                and n.casefold() in r["name"].casefold()
-                and not re.search(r"[\\/]", r["name"])
-                for r in labels.values()
-            )
-        ):
+        elif save and re.search("(?i)replace|overwrite|覆盖|替换", title + " " + " ".join(brief.values())):
             raise ValueError("Unverified overwrite")
         else:
             command = discovery.decide(

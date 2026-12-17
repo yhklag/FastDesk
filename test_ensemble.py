@@ -494,3 +494,38 @@ class EvidenceTests(unittest.TestCase):
                 ensemble.gui_binary(p)
             p.write_bytes(header + b"\x02\0")
             self.assertEqual(ensemble.gui_binary(p), p)
+
+    def test_generic_rotation_must_have_one_matching_sibling(self):
+        resolve = ensemble.studio.directed_command
+        a = {str(i): ("Tools > " + label, i) for i, label in enumerate(
+            ["Rotation", "Rotate Right", "Rotate Left", "Rotate Right 180"]
+        )}
+        self.assertEqual(resolve(a["0"], "顺时针转90度", a), a["1"])
+        self.assertEqual(resolve(a["0"], "90 degrees counterclockwise", a), a["2"])
+        self.assertEqual(resolve(a["0"], "顺时针转45度", a), a["0"])
+        self.assertEqual(resolve(a["0"], "转90度", a), a["0"])
+        a["4"] = ("Tools > Rotate 90 CW", 4)
+        self.assertEqual(resolve(a["0"], "顺时针转90度", a), a["0"])
+
+    def test_contradictory_text_lesson_cannot_propagate(self):
+        t = dict(
+            steps={"x": [dict(actions=["pick"], verified=True, written=True)], "y": []},
+            errors={}, checks={"x": {"ok": True}}, objectives={"x": {"effect": "keep matches"}},
+            software={"x": "editor"},
+        )
+        replies = [{"lessons": {"x": "remove matches"}}, {"valid": {"x": False}}]
+        with patch.object(ensemble.discovery, "decide", side_effect=replies):
+            self.assertEqual(ensemble.learn(t)["skills"], [])
+
+    def test_overwrite_requires_current_save_and_exact_filename(self):
+        with tempfile.TemporaryDirectory() as root:
+            d = Path(root) / "delivery"
+            d.mkdir()
+            p = d / "test.png"
+            p.write_bytes(b"old")
+            rows = [dict(kind="Text", name="test.png 已存在。\r\n要替换它吗?")]
+            confirm = ensemble.studio.confirm_bound_copy
+            self.assertTrue(confirm(rows, p, True))
+            self.assertFalse(confirm(rows, p, False))
+            self.assertFalse(confirm([dict(kind="Text", name="other." + rows[0]["name"])], p, True))
+            self.assertFalse(confirm(rows * 2, p, True))
