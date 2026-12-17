@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import os
 import hashlib
 import io
+import shutil
 import json
 import re
 import urllib.request
@@ -270,6 +271,57 @@ def confirmed_download(url, limit):
     raise ValueError("Unresolved download")
 
 
+def select_member(paths, info):
+    """Resolve a manifest shortcut without guessing between sibling builds."""
+    names = [Path(v) for v in paths]
+    exe = info["exe"].casefold()
+    hits = [p for p in names if p.name.casefold() == exe]
+    if not hits and info.get("version"):
+        pattern = re.escape(Path(exe).stem)+"[-_]"+re.escape(info["version"])+r"(?:[-_](?:x?64|amd64))?\.exe"
+        hits=[p for p in names if re.fullmatch(pattern,p.name,re.I)]
+    if len(hits)>1:
+        shortcut = info.get("shortcut",info["exe"] if info.get("root_shortcut") else "")
+        exact = [p for p in hits if shortcut and p==Path(shortcut)]
+        native = [p for p in hits if re.search(r"(?i)(?:x64|amd64|win64|64bit|64)$",p.parent.name)]
+        if len(exact)==1:
+            hits=exact
+        elif len(native)==1 and os.environ.get("PROCESSOR_ARCHITECTURE","").upper()=="AMD64":
+            hits=native
+    if len(hits)!=1:
+        raise ValueError("Unexpected executable")
+    return hits[0]
+
+
+def zip_member(z,info,limit):
+    if (
+        len(z.infolist()) > 6000
+        or sum(f.file_size for f in z.infolist()) > (640 if limit in (192 << 20, 260 << 20) else 320) << 20
+    ):
+        raise ValueError("Size limit")
+    for f in z.infolist():
+        path = PureWindowsPath(f.filename)
+        if (
+            path.anchor
+            or ".." in path.parts
+            or ":" in f.filename
+            or any(p.endswith((" ", ".")) or os.path.isreserved(p) for p in path.parts)
+            or (f.external_attr >> 16) & 0o170000 == 0o120000
+        ):
+            raise ValueError("Unsafe path")
+    return select_member((f.filename for f in z.infolist() if not f.is_dir()),info)
+
+
+def preflight(path,info):
+    """Fast metadata screening. Launch still verifies the complete archive digest."""
+    if path.stat().st_size > 260 << 20:
+        raise ValueError("Oversized")
+    if path.suffix.lower()==".zip":
+        with zipfile.ZipFile(path)as z:
+            zip_member(z,info,260 << 20)
+    elif path.suffix.lower()!=".7z" or not shutil.which("7z"):
+        raise ValueError("No extractor")
+
+
 def materialize(root, info, target):
     archive = root / (info["digest"] + ".zip")
     limit = info.get("limit", 96 << 20)
@@ -294,21 +346,7 @@ def materialize(root, info, target):
     existing=reuse and target.is_dir()
     if not existing:target.mkdir()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        if (
-            len(z.infolist()) > 6000
-            or sum(f.file_size for f in z.infolist()) > (640 if limit in (192 << 20, 260 << 20) else 320) << 20
-        ):
-            raise ValueError("Size limit")
-        for f in z.infolist():
-            path = PureWindowsPath(f.filename)
-            if (
-                path.anchor
-                or ".." in path.parts
-                or ":" in f.filename
-                or any(p.endswith((" ", ".")) or os.path.isreserved(p) for p in path.parts)
-                or (f.external_attr >> 16) & 0o170000 == 0o120000
-            ):
-                raise ValueError("Unsafe path")
+        member=zip_member(z,info,limit)
         if existing:
             if target.is_symlink() or target.is_junction():raise ValueError("Changed package folder")
             expected={target/f.filename:f for f in z.infolist() if not f.is_dir()}
@@ -319,18 +357,7 @@ def materialize(root, info, target):
                     if not f or p.stat().st_size!=f.file_size or p.read_bytes()!=z.read(f):raise ValueError("Changed package member")
             if expected:raise ValueError("Missing package member")
         else:z.extractall(target)
-    hits = list(target.rglob(info["exe"]))
-    if len(hits)>1 and info.get("root_shortcut") and (target/info["exe"]) in hits:
-        hits=[target/info["exe"]]
-    if not hits and info.get("version"):
-        # Some desktop ZIPs append the manifest version to the shortcut name.
-        match = (
-            re.escape(Path(info["exe"]).stem)
-            + "[-_]"
-            + re.escape(info["version"])
-            + r"(?:[-_](?:x?64|amd64))?\.exe"
-        )
-        hits = [p for p in target.rglob("*.exe") if re.fullmatch(match, p.name, re.I)]
-    if len(hits) != 1 or not hits[0].is_file() or not hits[0].resolve().is_relative_to(target.resolve()):
+    hit=target/member
+    if not hit.is_file() or not hit.resolve().is_relative_to(target.resolve()):
         raise ValueError("Unexpected executable")
-    return hits[0]
+    return hit

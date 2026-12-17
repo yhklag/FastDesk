@@ -361,3 +361,136 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(ensemble.bound_copy(label.replace("01843529", "01843528"), p))
         self.assertFalse(ensemble.bound_copy("…delivery/production.mlt", p))
         self.assertFalse(ensemble.bound_copy(label.replace(".mlt", ".mlt.bak"), p))
+
+    def test_resolve_shortcut_and_reject_ambiguous_or_unsafe_archive(self):
+        versions = ["a/view.exe", "b/view.exe"]
+        d = {"exe": "view.exe"}
+        with self.assertRaises(ValueError):
+            ensemble.discovery.select_member(versions, d)
+        self.assertEqual(ensemble.discovery.select_member(versions, dict(d, shortcut=versions[0])), Path(versions[0]))
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / "test.zip"
+            with ensemble.zipfile.ZipFile(archive, "w") as z:
+                z.writestr("view.exe", "invalid")
+                z.writestr("../escape.txt", "test")
+            with self.assertRaisesRegex(ValueError, "Unsafe"):
+                ensemble.discovery.preflight(archive, d)
+            with patch.object(ensemble, "candidates", return_value={"bad": d}), patch.object(
+                ensemble, "package", return_value=archive
+            ), patch.object(ensemble, "elect") as vote:
+                pool, plan, selected = ensemble.choose(Path(root), "", ["f"], [], {})
+                vote.assert_not_called()
+                self.assertEqual((pool, selected), ({}, {}))
+                self.assertIn("bad", plan["rejected"])
+
+    def test_row_constraints_and_loop_detection(self):
+        rows = list("abcdef")
+        self.assertEqual(ensemble.selection(rows, [2, 3, 6]), list("bcf"))
+        self.assertEqual(ensemble.cuts(6, [2, 3, 6]), [[3, 5], [0, 1]])
+        for ids in (None, [], [1, 1], [2, 1], [True], [7], list(range(1, 7))):
+            self.assertIsNone(ensemble.selection(rows, ids))
+        event = dict(before="x", after="y", actions=["a"])
+        self.assertFalse(ensemble.stalled([event, dict(event, after="z")]))
+        self.assertTrue(ensemble.stalled([event, dict(event, after="z"), event]))
+
+    def test_rollback_needs_a_real_change_and_restored_file(self):
+        rows = ["old", "kept"]
+        with tempfile.TemporaryDirectory() as root:
+            d = Path(root) / "delivery"
+            d.mkdir()
+            p = d / "part.txt"
+            for altered, restored in ((True, True), (False, True), (True, False)):
+                p.write_text("old\nkept", "utf8")
+                steps = []
+
+                def input_event(app, keys, event):
+                    event["actions"].extend(keys)
+                    if "delete" in keys and altered:
+                        p.write_text("wrong", "utf8")
+                    if "ctrl+z" in keys and restored:
+                        p.write_text("old\nkept", "utf8")
+
+                with patch.object(ensemble.gui, "GetWindowText", return_value=p.name), patch.object(
+                    ensemble, "target", return_value=3
+                ), patch.object(ensemble, "guarded_input", side_effect=input_event), patch.object(
+                    ensemble, "matching_editor", return_value=7
+                ), patch.object(ensemble, "replace_selection", return_value=False), patch.object(
+                    ensemble.roam, "render", return_value=Image.new("RGB", (1, 1))
+                ), patch.object(ensemble.time, "sleep"), patch.object(
+                    ensemble, "focus_child", side_effect=ValueError("Stop before typing")
+                ), self.assertRaises(ValueError):
+                    ensemble.text_commit((p.name, None, 3), (3, None, None, {"key": "v"}), rows, [2], p, steps)
+                self.assertEqual(steps[1]["verified_undo"], altered and restored)
+                self.assertEqual(steps[1]["restored"], restored)
+
+    def test_geometry_uses_full_document_and_exif(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "opaque.jpg"
+            frame = {"aspect": "竖"}
+            self.assertIs(ensemble.studio.document_geometry(p, frame), frame)
+            image = Image.new("RGB", (31, 19))
+            image.save(p)
+            self.assertEqual(ensemble.studio.document_geometry(p, frame)["aspect"], "横")
+            orientation = image.getexif()
+            orientation[274] = 6
+            image.save(p, exif=orientation)
+            self.assertEqual(ensemble.studio.document_geometry(p, frame)["pixels"], [19, 31])
+
+    def test_memory_ranks_verified_replacement_first(self):
+        t = dict(
+            steps={"a": [dict(actions=["failed"], mismatch=True), dict(actions=["verified"], written=True)]},
+            errors={},
+            checks={"a": {"ok": True}},
+            objectives={"a": {"effect": "keep"}},
+            software={"a": "second"},
+            plan={"choices": {"a": ["first", "second"]}},
+        )
+        with patch.object(ensemble.discovery, "decide", return_value={"lessons": {}}) as reason:
+            memo = ensemble.learn(t)
+        self.assertEqual(memo["plan"]["choices"]["a"], ["second", "first"])
+        self.assertNotIn("failed", str(reason.call_args.args[1]))
+        self.assertEqual(t["plan"]["choices"]["a"][0], "first")
+
+    def test_temporary_enumeration_failure_is_bounded(self):
+        transient = ensemble.gui.error(2, "EnumWindows", "transient")
+        with patch.object(ensemble.gui, "EnumWindows", side_effect=[transient, None]) as enum:
+            self.assertEqual(ensemble.roam.handles(None), [])
+            self.assertEqual(enum.call_count, 2)
+        with patch.object(ensemble.gui, "EnumWindows", side_effect=transient) as enum, self.assertRaises(
+            ensemble.gui.error
+        ):
+            ensemble.roam.handles(None)
+        self.assertEqual(enum.call_count, 3)
+
+    def test_late_overwrite_does_not_count_as_save(self):
+        with tempfile.TemporaryDirectory() as root:
+            d = Path(root) / "delivery"
+            d.mkdir()
+            p = d / "a.png"
+            p.write_bytes(b"original")
+            prior = ensemble.hashlib.sha256(p.read_bytes()).digest()
+
+            def dialog(proc, layer, path, bridge, report):
+                if layer == 3:
+                    path.write_bytes(b"result")
+
+            with patch.object(ensemble.roam, "handles", side_effect=[[2], [2], [1], [3], [1]]), patch.object(
+                ensemble.gui, "GetClassName", return_value="#32770"
+            ), patch.object(ensemble.roam, "children", return_value=[]), patch.object(
+                ensemble.roam, "file_edit", return_value=True
+            ), patch.object(ensemble.gui, "IsWindowEnabled", return_value=True), patch.object(
+                ensemble.relay, "dialog", side_effect=dialog
+            ) as confirm, patch.object(ensemble.time, "sleep"):
+                ensemble.confirm_save_copy(None, 1, p, None, {}, prior)
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(p.read_bytes(), b"result")
+
+    def test_exclude_console_entrypoint(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "x.exe"
+            header = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + bytes(88)
+            p.write_bytes(header + b"\x03\0")
+            with self.assertRaisesRegex(ValueError, "GUI executable"):
+                ensemble.gui_binary(p)
+            p.write_bytes(header + b"\x02\0")
+            self.assertEqual(ensemble.gui_binary(p), p)

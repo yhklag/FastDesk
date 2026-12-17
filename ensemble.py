@@ -28,12 +28,12 @@ def catalog(cache, exclude=()):
         ):
             continue
         if not re.search(
-            r"(?i)editor|sound|video|audio|music|production|composition|track|sequence|recording|captions|arrange|mixing|creative|subtitle|midi|synthesizer|multimedia|animation|archive|spreadsheet|CSV|diagram|vector illustration|mind map|drawing|CAD |graphical tool",
+            r"(?i)notepad|rich text|image viewer|photo viewer|file archiver|archive manager|raster graphics|editor|sound|video|audio|music|production|composition|track|sequence|recording|captions|arrange|mixing|creative|subtitle|midi|synthesizer|multimedia|animation|archive|spreadsheet|CSV|diagram|vector illustration|mind map|drawing|CAD |graphical tool",
             title,
         ):
             continue
         if re.search(
-            "(?i)system|password|network|driver|encryp|cloud|plugin|browser|screen|capture|security|backup|terminal|keyboard|clipboard|stream|download|file manager|registry|account|firmware|database|device|remote|command.line|script|server|game|wallpaper|desktop client|executable|debug|monitor",
+            "(?i)system|password|network|driver|encryp|cloud|plugin|browser|screen|capture|security|backup|terminal|keyboard|clipboard|stream|download|file manager|registry|account|firmware|database|device|remote|command.line|(?:^|[^a-z])script(?:[^a-z]|$)|server|game|wallpaper|desktop client|executable|debug|monitor",
             title,
         ):
             continue
@@ -45,6 +45,7 @@ def catalog(cache, exclude=()):
         pool[k] = dict(
             desc=title,
             exe=exe,
+            shortcut=m["shortcuts"][0][0],
             root_shortcut=not m.get("extract_dir") and m["shortcuts"][0][0] == exe,
             digest=m["hash"],
             url=url,
@@ -55,12 +56,14 @@ def catalog(cache, exclude=()):
     return pool
 
 
-PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、编程工具、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入至多四个，绝不选目录之外的程序。"""
+PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、编程工具、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入列出所有可用备选，至多四个。只需保留或去除若干原始行的纯文本（含字幕、表格数据、配置、标记文本），首选支持标准行选择、原样保留格式的通用文本编辑器，不要选择可能自动格式化或预览的专用程序。优先有标准原生控件和菜单的兼容程序。优先可靠的原生界面与直接保存，排除只读和预览器。处理图像和音视频必须确实支持所需图形或声音编辑，不能使用源码编辑器。绝不选目录之外的程序。"""
 
 
 def elect(pool, goal, names, learned=None):
     brief = {k: d["desc"][:104] for k, d in pool.items()}
     data = dict(goal=goal, inputs=sorted(names), available=brief)
+    if any(d.get("bytes") for d in pool.values()):
+        data["archive_mb"] = {k: max(1, d["bytes"] >> 20) for k, d in pool.items()}
     key = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     prior = (learned or {}).get("plan", {})
     same = prior.get("key") == key
@@ -96,11 +99,24 @@ def package(cache, meta):
     return cache / (meta["digest"] + suffix)
 
 
+def gui_binary(path):
+    """Skip console releases before they can open a document on the worker desktop."""
+    with path.open("rb") as f:
+        start = f.read(64)
+        if len(start) != 64 or start[:2] != b"MZ":
+            raise ValueError("Invalid desktop executable")
+        f.seek(int.from_bytes(start[60:], "little"))
+        pe = f.read(94)
+    if len(pe) != 94 or pe[:4] != b"PE\0\0" or int.from_bytes(pe[92:], "little") != 2:
+        raise ValueError("Not a Windows GUI executable")
+    return path
+
+
 def unpack(cache, d, tmp):
     """Extract a checked archive once, inside the disposable worker folder."""
     p = package(cache, d)
     if p.suffix == ".zip":
-        return discovery.materialize(cache, dict(d, limit=260 << 20), tmp)
+        return gui_binary(discovery.materialize(cache, dict(d, limit=260 << 20), tmp))
     if p.stat().st_size > 260 << 20 or hashlib.sha256(p.read_bytes()).hexdigest() != d["digest"]:
         raise ValueError("Invalid release")
     seven = shutil.which("7z")
@@ -142,19 +158,20 @@ def unpack(cache, d, tmp):
             raise ValueError("Invalid link")
         if f.is_file() and f.name.casefold() == d["exe"].casefold():
             hits.append(f)
-    if len(hits) != 1 or not hits[0].resolve().is_relative_to(src.resolve()):
+    hit = src / discovery.select_member([f.relative_to(src) for f in hits], d)
+    if not hit.is_file() or not hit.resolve().is_relative_to(src.resolve()):
         raise ValueError("Unexpected executable")
-    return hits[0]
+    return gui_binary(hit)
 
 
 def candidates(cache, exclude, additional=None):
     pool = catalog(cache, exclude)
     for k, d in (additional or {}).items():
-        if k in pool or k in HISTORY or k in exclude:
+        if k in pool or k in exclude:
             continue
         if not re.fullmatch("[a-z0-9_-]{1,48}", k) or not re.fullmatch("[a-f0-9]{64}", d["digest"]):
             raise ValueError("Bad catalog entry")
-        if not re.fullmatch(r"[\w +-]+\.exe", d["exe"], re.I) or not d["url"].startswith("https://"):
+        if not re.fullmatch(r"[\w .+-]+\.exe", d["exe"], re.I) or not d["url"].startswith("https://"):
             raise ValueError("Bad release")
         pool[k] = {key: d[key] for key in ("exe", "version", "desc", "digest", "url")} | dict(
             assets=True, limit=260 << 20
@@ -165,7 +182,23 @@ def candidates(cache, exclude, additional=None):
 def choose(cache, goal, names, exclude, memory, additional=None):
     pool = candidates(cache, exclude, additional)
     pool = {k: d for k, d in pool.items() if package(cache, d).is_file()}
+    rejected = {}
+
+    def screen_package(k):
+        try:
+            discovery.preflight(package(cache, pool[k]), pool[k])
+        except (ValueError, OSError, zipfile.BadZipFile) as e:
+            rejected[k] = str(e)[:96]
+
+    with ThreadPoolExecutor(4) as checks:
+        list(checks.map(screen_package, pool))
+    pool = {k: d for k, d in pool.items() if k not in rejected}
+    if not pool:
+        return {}, dict(choices={}, rejected=rejected, reused=False), {}
+    for d in pool.values():
+        d["bytes"] = package(cache, d).stat().st_size
     plan = elect(pool, goal, names, memory)
+    plan["rejected"] = rejected
     selected = {}
     for n in sorted(names, key=lambda n: len(plan["choices"][n])):
         for k in plan["choices"][n]:
@@ -196,7 +229,7 @@ def window(p):
 def start(cache, tmp, work, meta, key, n):
     clock = time.perf_counter()
     p = roam.launch(cache, tmp / key, dict(meta, canvas=True, native_surface=True), work / n, extract=unpack)
-    limit = time.monotonic() + 20
+    limit = time.monotonic() + 10
     while time.monotonic() < limit and p.poll() is None:
         bound = editor_process(p)
         try:
@@ -685,9 +718,21 @@ def keyboard(p, h, keys, *, tool=False):
             state[mods[m]] = 128
         user.SetKeyboardState(state)
         scan = user.MapVirtualKeyW(code, 0) << 16
+        if code in (35, 36, 37, 38, 39, 40, 46):
+            scan |= 1 << 24
+
+        def send(vk, up):
+            bits = (user.MapVirtualKeyW(vk, 0) << 16) | 1 | (0xC0000000 if up else 0)
+            gui.PostMessage(focus, 257 if up else 256, vk, ctypes.c_int(bits).value)
+
+        for m in parts:
+            send(mods[m], False)
         gui.PostMessage(focus, 256, code, scan | 1)
         gui.PostMessage(focus, 257, code, ctypes.c_int(scan | 0xC0000001).value)
-        time.sleep(0.09)
+        time.sleep(0.045)
+        for m in reversed(parts):
+            send(mods[m], True)
+        time.sleep(0.012)
     finally:
         user.SetKeyboardState(old)
         user.AttachThreadInput(me, tid, False)
@@ -836,10 +881,13 @@ def draft(goal, observed, memory):
         req["locator_request"] = (
             "如需选定单行，额外给该文件的 work 项添加 locator 字段，填写当前目标行唯一的可见单元格值，不含保留项。没有可靠值就省略。"
         )
-    data = discovery.decide(PLAN, req, [])
+    instruction = PLAN
+    if any(e.get("source_rows") for e in observed.values()):
+        instruction += " 重要：凡是有source_rows的文件，可通过保留或筛掉原行实现时，在每个对应work项里必须增加字段keep，返回要留下的原始行号数组（整数，从1开始，保留中间空行，去掉多余首尾空行）。不确定或者需要其他编辑才省略。"
+    data = discovery.decide(instruction, req, [])
     if re.search("若|如果|否则|根据.*判断|若是|或末段", str(data.get("work", {}))):
         data = discovery.decide(
-            PLAN,
+            instruction,
             dict(
                 req,
                 warning="必须根据已有原始证据解出条件。每个文件仅填写确定需编辑的效果；不要复述若或否则；当条件只影响另一个文件，不得写入当前文件。",
@@ -851,7 +899,7 @@ def draft(goal, observed, memory):
     for clause in re.findall(r"(?:[，。]|^)\s*(?:再|随后|最后)(?:做|进行)?([^，。；]{2,18})", goal):
         if clause not in str([v.get("effect", "") for v in work.values()]):
             work = discovery.decide(
-                PLAN,
+                instruction,
                 dict(
                     req,
                     previous=work,
@@ -860,6 +908,20 @@ def draft(goal, observed, memory):
                 [],
             ).get("work", {})
             break
+    missing = {
+        n: e["source_rows"]
+        for n, e in observed.items()
+        if e.get("source_rows") and not work.get(n, {}).get("keep")
+    }
+    if missing:
+        answer = discovery.decide(
+            '根据已经解出的目标和原文，若文件只需保留某些整行，列出必须保留的原行号，包括需要的中间空行，不要带多余的首尾空行。其他操作给空。只给 JSON {"keep":{"文件名":[1,2]}}。',
+            dict(objectives=work, rows=missing),
+            [],
+        )
+        for n in missing:
+            if n in work:
+                work[n]["keep"] = answer.get("keep", {}).get(n, [])
     if set(work) != set(observed):
         raise ValueError("Missing file in goal")
     for n, v in work.items():
@@ -1237,6 +1299,49 @@ def scoped_member(work, n, steps, labels, effect):
         return members.count(target) == 1 and set(members).intersection(labels) == {target}
 
 
+def confirm_save_copy(p, base, path, bridge, log, prior):
+    """Handle a native Save As even when a separate format panel has focus."""
+    if (
+        path.parent.name != "delivery"
+        or path.is_symlink()
+        or path.stat().st_nlink != 1
+        or path.resolve().parent != path.parent.resolve()
+    ):
+        raise ValueError("Unbound delivery copy")
+    for _ in range(10):
+        dialogs = [
+            w
+            for w in roam.handles(p)
+            if w != base and gui.GetClassName(w) == "#32770" and roam.file_edit(w, roam.children(w))
+        ]
+        if len(dialogs) > 1:
+            raise ValueError("Ambiguous save dialog")
+        if dialogs:
+            break
+        if changed(path, prior):
+            return
+        time.sleep(0.07)
+    else:
+        return
+    report = dict(events=log.setdefault("dialogs", []))
+    layer = dialogs[0]
+    others = set(roam.handles(p)) - {layer}
+    relay.dialog(p, layer, path, bridge, report)
+    for _ in range(30):
+        time.sleep(0.08)
+        wins = roam.handles(p)
+        # A closing file picker may re-enable its owner before the overwrite prompt is created.
+        if base in wins and gui.IsWindowEnabled(base) and changed(path, prior):
+            return
+        fresh = [h for h in wins if h not in (layer, base) and h not in others and gui.GetClassName(h) == "#32770"]
+        if len(fresh) == 1 and layer not in wins:
+            if path.is_symlink() or path.resolve().parent != path.parent.resolve() or path.stat().st_nlink != 1:
+                raise ValueError("Delivery path changed")
+            others.add(fresh[0])
+            relay.dialog(p, fresh[0], path, bridge, report)
+    raise ValueError("No verified save return")
+
+
 def act(app, s, request, bridge, log, out, cache, prior, work):
     n, p, base = app
     h, im, items, data = s
@@ -1369,6 +1474,14 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                 break
             time.sleep(0.12)
     time.sleep(0.29)
+    if (
+        h == base
+        and event["actions"]
+        and (event["actions"][-1].lower() == "ctrl+s" or relay.persist(event["actions"][-1]))
+        and work.resolve() == (out / "delivery").resolve()
+        and (out / "inputs" / n).is_file()
+    ):
+        confirm_save_copy(p, base, work / n, bridge, log, prior)
     if h != base and h in present(p):
         for _ in range(7):
             if h not in present(p) or target(p, base) != h:
@@ -1517,7 +1630,7 @@ lock = threading.Lock()
 
 
 def load_window(p, n, bridge):
-    limit = time.monotonic() + 12
+    limit = time.monotonic() + 6
     while time.monotonic() < limit:
         try:
             wins = roam.handles(p)
@@ -1558,6 +1671,224 @@ def load_window(p, n, bridge):
     raise ValueError("Could not prove input binding")
 
 
+def lines_for_edit(path):
+    """Bounded text input for source-preserving edits. Never interpret program text."""
+    if path.suffix.lower() not in {
+        ".md",
+        ".txt",
+        ".log",
+        ".csv",
+        ".tsv",
+        ".ini",
+        ".srt",
+        ".vtt",
+        ".rst",
+        ".properties",
+        ".tex",
+        ".ass",
+        ".lst",
+        ".cue",
+        ".m3u",
+        ".po",
+        ".sub",
+    }:
+        return None
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 8192:
+        return None
+    try:
+        data = path.read_text("utf-8-sig").splitlines()
+    except UnicodeError:
+        return None
+    if 1 < len(data) <= 80 and all(not s or s.expandtabs().isprintable() for s in data):
+        return data
+
+
+def selection(rows, ids):
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(type(i) is not int or not 1 <= i <= len(rows) for i in ids)
+    ):
+        return None
+    if ids != sorted(set(ids)) or len(ids) == len(rows):
+        return None
+    return [rows[i - 1] for i in ids]
+
+
+def cuts(count, ids):
+    """Non-overlapping, bottom-up ranges. Original row numbers stay valid."""
+    ranges = []
+    for i in range(1, count + 1):
+        if i in ids:
+            continue
+        if not ranges or ranges[-1][1] != i - 1:
+            ranges.append([i - 1, i])
+        else:
+            ranges[-1][1] = i
+    return ranges[::-1]
+
+
+def matching_editor(root, rows):
+    try:
+        controls = panels.doc_controls(root)
+        if len(controls) == 1 and relay.native.read_value(controls[0], 16385).splitlines() == rows:
+            return controls[0]
+    except (gui.error, RuntimeError, OSError):
+        return None
+
+
+def replace_selection(app, hwnd, rows, kept):
+    _, p, h = app
+    if target(p, h) != h or matching_editor(h, rows) != hwnd:
+        raise ValueError("Document changed")
+    relay.native.send(hwnd, 0xB1, 0, 0x7FFFFFFF)
+    text = ctypes.create_unicode_buffer("\r\n".join(kept))
+    relay.native.send(hwnd, 0xC2, 1, ctypes.addressof(text))
+    if matching_editor(h, kept) != hwnd:
+        if matching_editor(h, rows) != hwnd:
+            raise ValueError("Control readback mismatch")
+        return False
+    return True
+
+
+def guarded_input(app, keys, event):
+    _, p, h = app
+    for key in keys:
+        if target(p, h) != h:
+            raise ValueError("Focus changed during input")
+        keyboard(p, h, key)
+        event["actions"].append(key)
+
+
+def text_commit(app, state, rows, ids, path, steps):
+    n, p, h = app
+    expected = selection(rows, ids)
+    if expected:
+        while len(ids) > 1 and ids[-1] < len(rows) and not expected[-1].strip():
+            ids = ids[:-1]
+            expected = expected[:-1]
+    if expected is None or state[0] != h:
+        raise ValueError("No verified range")
+
+    def valid():
+        return (
+            path.parent.name == "delivery"
+            and path.name == n
+            and path.is_file()
+            and path.stat().st_nlink == 1
+            and not path.is_symlink()
+            and path.resolve().parent == path.parent.resolve()
+            and re.search(
+                r"(?<![\w.])" + re.escape(Path(n).stem) + "(?:" + re.escape(path.suffix) + r")?(?![\w.])",
+                gui.GetWindowText(h),
+                re.I,
+            )
+        )
+
+    if not valid() or lines_for_edit(path) != rows:
+        raise ValueError("Stale document")
+    ranges = cuts(len(rows), ids)
+    if len(ranges) > 10:
+        raise ValueError("Too many ranges")
+
+    def matches(goal):
+        for _ in range(10):
+            if valid() and path.stat().st_size <= 16384:
+                try:
+                    if path.read_text("utf-8-sig").splitlines() == goal:
+                        return True
+                except (OSError, UnicodeError):
+                    pass
+            time.sleep(0.04)
+        return False
+
+    field = matching_editor(h, rows)
+    for method in (["control"] if field else []) + ["range", "replace"]:
+        event = dict(before=state[3]["key"], actions=[], method=method, ranges=ranges)
+        steps.append(event)
+        if method == "control":
+            event["actions"].append("replace verified selection")
+            if not replace_selection(app, field, rows, expected):
+                event["unchanged"] = True
+                continue
+        elif method == "range":
+            for lo, hi in ranges:
+                keys = ["ctrl+home"] + ["down"] * lo + ["home"]
+                if hi == len(rows):
+                    keys = ["ctrl+home"] + ["down"] * (lo - 1) + ["end", "ctrl+shift+end"]
+                else:
+                    keys += ["shift+down"] * (hi - lo)
+                guarded_input(app, keys + ["delete"], event)
+        else:
+            if len("\n".join(expected)) > 2048:
+                break
+            guarded_input(app, ["ctrl+a"], event)
+            # Only re-enter exact lines from this input. Never type model-generated commands.
+            if target(p, h) != h or not valid():
+                raise ValueError("Editor changed")
+            hwnd = focus_child(p, h)
+            body = "\r".join(expected).encode("utf-16-le")
+            for j in range(0, len(body), 2):
+                if j % 96 == 0 and (target(p, h) != h or roam.pid(hwnd) != p.pid):
+                    raise ValueError("Focus moved")
+                unit = int.from_bytes(body[j : j + 2], "little")
+                if unit in (9, 13):
+                    guarded_input(app, ["tab" if unit == 9 else "enter"], event)
+                else:
+                    gui.PostMessage(hwnd, 258, unit, 1)
+            time.sleep(0.16)
+            event["actions"].append("type retained source")
+        if not valid():
+            raise ValueError("Unbound save")
+        guarded_input(app, ["ctrl+s"], event)
+        if matches(expected):
+            event.update(written=True, verified=True)
+            return
+        event["mismatch"] = True
+        if valid() and target(p, h) == h:
+            im = roam.render(p, h)
+            event["failed_view"] = hashlib.sha256(im.tobytes()).hexdigest()[:16]
+            im.save(path.parent.parent / (event["failed_view"] + ".png"))
+        if valid() and path.stat().st_size <= 16384:
+            current = path.read_bytes()
+            event["unexpected_digest"] = hashlib.sha256(current).hexdigest()
+            actual = current.decode("utf-8-sig", errors="replace").splitlines()
+            event["observed_lengths"] = [len(s) for s in actual][:80]
+            event["altered"] = actual != rows
+        if not valid() or target(p, h) != h:
+            break
+        guarded_input(app, ["ctrl+z"] * (len(ranges) if method == "range" else 1) + ["ctrl+s"], event)
+        event["restored"] = matches(rows)
+        event["verified_undo"] = bool(event.get("altered") and event["restored"])
+        if not event["restored"]:
+            break
+    raise ValueError("Unexpected text after edit")
+
+
+def focus_child(p, h):
+    info = ctypes.create_string_buffer(8 + 6 * ctypes.sizeof(ctypes.c_void_p) + 16)
+    ctypes.c_uint.from_buffer(info).value = len(info)
+    tid, pid = win32process.GetWindowThreadProcessId(h)
+    if pid != p.pid or not ctypes.windll.user32.GetGUIThreadInfo(tid, info):
+        raise ValueError("Unknown focus")
+    hwnd = ctypes.c_void_p.from_buffer(info, 8 + ctypes.sizeof(ctypes.c_void_p)).value
+    if not hwnd or roam.pid(hwnd) != pid or not (hwnd == h or gui.IsChild(h, hwnd)):
+        raise ValueError("No editor focus")
+    return hwnd
+
+
+def stalled(history):
+    if len(history) < 2:
+        return False
+    last = history[-1]
+    if not last.get("after"):
+        return False
+    return any(
+        (e["before"], e.get("actions"), e.get("after")) == (last["before"], last["actions"], last["after"])
+        for e in history[:-1]
+    )
+
+
 def run(tmp, x, port):
     roam.private_desktop()
     cache = Path(x["cache"])
@@ -1571,6 +1902,7 @@ def run(tmp, x, port):
     states = {}
     apps = {}
     seen = {}
+    texts = {n: rows for n in names if (rows := lines_for_edit(out / "inputs" / n))}
     text_cache = {}
     prior = {n: hashlib.sha256((work / n).read_bytes()).digest() for n in names}
     log = dict(
@@ -1582,6 +1914,7 @@ def run(tmp, x, port):
         errors={},
         runs=[],
         experience=bool(memory),
+        attempts=[],
     )
 
     def timed(op, n, fn, *a):
@@ -1602,6 +1935,10 @@ def run(tmp, x, port):
         record()
 
     with ThreadPoolExecutor(5) as ex:
+        plan_text = None
+        if parallel and set(texts) == set(names):
+            numbered = {n: dict(source_rows={str(i): v for i, v in enumerate(texts[n], 1)}) for n in names}
+            plan_text = ex.submit(timed, "reason", "both", draft, goal, numbered, memory)
         loading = ex.submit(
             planner.request,
             port,
@@ -1614,7 +1951,10 @@ def run(tmp, x, port):
         log.update(plan=plan, software=selected, versions={k: pool[k]["version"] for k in selected.values()})
         (out / "plan.json").write_text(json.dumps(log, ensure_ascii=False), "utf8")
 
-        def boot(n, k):
+        reserved = set(selected.values())
+        attempts_lock = threading.Lock()
+
+        def bind(n, k):
             text_cache[n] = tmp / k / "local"
             p, ms = start(cache, tmp, work, pool[k], k, n)
             bridge_tool = panels.Bridge(building.result())
@@ -1626,8 +1966,59 @@ def run(tmp, x, port):
                 h = load_window(p, n, bridge_tool)
             return n, p, h
 
+        def boot(n, k=None):
+            choices = ([k] if k else []) + plan["choices"].get(n, [])
+            last = "No compatible desktop editor"
+            for candidate in dict.fromkeys(choices):
+                with attempts_lock:
+                    if candidate != k and candidate in reserved:
+                        continue
+                    reserved.add(candidate)
+                    item = dict(name=n, id=candidate, started=seek.ms(start_at))
+                    log["attempts"].append(item)
+                try:
+                    app = bind(n, candidate)
+                    selected[n] = candidate
+                    log["versions"][candidate] = pool[candidate]["version"]
+                    item["bound"] = True
+                    return app
+                except Exception as e:
+                    last = item["error"] = str(e)[:96]
+                finally:
+                    item["ended"] = seek.ms(start_at)
+            raise ValueError(last)
+
+        def retire(n):
+            a = apps.pop(n, None)
+            if a:
+                _, p, h = a
+                if p.poll() is None and roam.pid(h) == p.pid:
+                    p.terminate()
+                    p.wait(timeout=3)
+            path = work / n
+            original = out / "inputs" / n
+            if (
+                path.parent != work
+                or work.name != "delivery"
+                or work.is_symlink()
+                or work.is_junction()
+                or path.is_symlink()
+                or not path.is_file()
+                or path.stat().st_nlink != 1
+                or not original.is_file()
+                or original.is_symlink()
+                or hashlib.sha256(original.read_bytes()).digest() != prior[n]
+            ):
+                raise ValueError("Cannot restore this copy")
+            if changed(path, prior[n]):
+                shutil.copyfile(original, path)
+                if changed(path, prior[n]):
+                    raise ValueError("Restore failed")
+                if log["steps"][n]:
+                    log["steps"][n][-1]["reset_copy"] = True
+
         jobs = {}
-        for n, k in selected.items():
+        for n, k in list(selected.items()):
             jobs[n] = ex.submit(timed, "launch", n, boot, n, k)
             if not parallel:
                 jobs[n].exception()
@@ -1669,7 +2060,11 @@ def run(tmp, x, port):
                 continue
             save(n, s)
             loading.result()
-            vis[n] = ex.submit(timed, "vision", n, observe, port, s[1], goal, n)
+            if n in texts and not s[3].get("grid") and s[0] == a[2]:
+                vis[n] = ex.submit(dict)
+            else:
+                texts.pop(n, None)
+                vis[n] = ex.submit(timed, "vision", n, observe, port, s[1], goal, n)
             if not parallel:
                 try:
                     vis[n].result()
@@ -1700,14 +2095,40 @@ def run(tmp, x, port):
                     "vision",
                 )
             }
+            if n in texts:
+                seen[n]["source_rows"] = {str(i): r for i, r in enumerate(texts[n], 1)}
             seen[n]["bands"] = [v for v in data["items"].values() if v.startswith("region ")]
-        log["objectives"] = timed("reason", "both", draft, goal, seen, memory)
+        if plan_text and set(texts) == set(names) and not plan_text.exception():
+            log["objectives"] = plan_text.result()
+            log["overlapped_reason"] = True
+        else:
+            log["objectives"] = timed("reason", "both", draft, goal, seen, memory)
         record()
+
+        def on_failure(n):
+            retire(n)
+            if n in texts and not any(k not in reserved for k in plan["choices"].get(n, [])):
+                unused = {
+                    k: d
+                    for k, d in pool.items()
+                    if k not in reserved
+                    and re.search("(?i)text editor|notepad|source code editor|programmer.s editor", d["desc"])
+                }
+                if unused:
+                    proposal = elect(unused, goal, [n])
+                    plan["choices"][n].extend(proposal["choices"][n])
+                    log["runs"].append(dict(name=n, alternatives=proposal["choices"][n]))
+            apps[n] = a = timed("reselect", n, boot, n)
+            s = timed("observe", n, screen, a, bridge, out, 0, text_cache)
+            save(n, s)
+            log["steps"][n].append(dict(before=s[3]["key"], actions=["switch editor"], editor=selected[n]))
 
         def ask(n):
             state = states[n][3]
             objective = log["objectives"][n]
             history = list(log["steps"][n])
+            if n in texts and selection(texts[n], objective.get("keep")):
+                return ex.submit(dict, keep=objective["keep"])
             if not history:
                 locator = objective.get("locator")
                 if not isinstance(locator, str) or locator.casefold() not in objective["effect"].casefold():
@@ -1734,11 +2155,27 @@ def run(tmp, x, port):
                 try:
                     job = pending.pop(n, None) or ask(n)
                     req = job.result()
+                    if req.get("keep") and n in texts:
+                        timed(
+                            "input",
+                            n,
+                            text_commit,
+                            apps[n],
+                            states[n],
+                            texts[n],
+                            req["keep"],
+                            work / n,
+                            log["steps"][n],
+                        )
+                        save(n, None)
+                        continue
                     nxt = timed(
                         "input", n, act, apps[n], states[n], req, bridge, log, out, text_cache, prior[n], work
                     )
                     save(n, nxt)
                     hist = log["steps"][n]
+                    if stalled(hist):
+                        raise ValueError("Repeated transition")
                     if len(hist) >= 4 and len({i.get("after") for i in hist[-4:]}) == 1:
                         raise ValueError("No visual progress")
                     if len(hist) >= 3 and len({str(v["actions"]) for v in hist[-3:]}) == 1:
@@ -1749,8 +2186,16 @@ def run(tmp, x, port):
                     import traceback
 
                     (out / (n + ".error.txt")).write_text(traceback.format_exc(), "utf8")
-                    log["errors"][n] = str(e)[:100]
+                    failure = str(e)[:100]
+                    log["runs"].append(dict(name=n, editor=selected[n], error=failure))
+                    try:
+                        on_failure(n)
+                    except Exception as other:
+                        log["errors"][n] = failure + " / " + str(other)[:90]
                     record()
+    for n in names:
+        if states.get(n) and n not in log["errors"]:
+            log["errors"][n] = "Step budget exhausted"
     return log
 
 
@@ -1764,7 +2209,9 @@ def learn(trace):
         evidence[n] = dict(
             effect=trace["objectives"][n]["effect"],
             events=[
-                dict(act=r["actions"], delta=r.get("delta"), written=r.get("written", False)) for r in steps
+                dict(act=r["actions"], delta=r.get("delta"), written=r.get("written", False))
+                for r in steps
+                if not any(r.get(k) for k in ("mismatch", "unchanged", "reset_copy", "error"))
             ],
         )
     if not evidence:
@@ -1788,7 +2235,12 @@ def learn(trace):
                 skill["binding"] = "row"
     memory = dict(skills=skills)
     if len(evidence) == len(trace["steps"]):
-        memory["plan"] = trace["plan"]
+        plan = trace["plan"]
+        choices = {}
+        for n, keys in plan.get("choices", {}).items():
+            winner = trace["software"].get(n)
+            choices[n] = ([winner] + [k for k in keys if k != winner]) if winner in keys else list(keys)
+        memory["plan"] = dict(plan, choices=choices)
         memory["hints"] = {}
         for n in evidence:
             hints = []

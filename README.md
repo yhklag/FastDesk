@@ -145,6 +145,12 @@ The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab
 
 ## 多轨工程、音频与跨领域实测
 
+桌面实验会在选型前检查缓存包的体积和 ZIP 目录，启动前核对完整哈希及 Windows 图形程序入口。在新建的交付副本上，绑定失败、反复出现相同状态或文本回读不符时，可以切换备选程序。程序尝试、失败原因和耗时见轨迹中的 `attempts`、`runs` 和 `timeline`。通用图形编辑仍需独立的内容验收。
+
+对支持的 UTF-8 小文本，规划器可以根据跨文件目标选择保留的原行。行数最多 80，文件最多 8192 字节。原文可能完整发送给模型。机械执行只操作绑定窗口，优先用可回读控件，再试键盘选择和原文重输。每次保存后读取交付副本核对行序。发现文件确实改错且撤销后核对恢复原行，才记作 `verified_undo`。退出本次进程并从未改动的输入恢复副本另记 `reset_copy`。两者都不能证明目标已完成。只用非敏感、可丢弃样本，并单独验收最终文件。
+
+严格评测时冻结源码、候选包、历史排除集合和评分规则。保留提名下载失败、启动失败和超时。报告第一次尝试、整题成功率和包含失败的总耗时，另列准备成本。内置历史表仅用于缩小默认目录。显式提供的补充目录可重新引入历史软件，显式排除名单仍优先。扩充软件池或重复原题的结果不能推算新软件盲测成绩。
+
 [ensemble.py](ensemble.py) 负责从目标、已授权的输入名和候选目录选择程序。它结合本地视觉模型、控件树、光学文字识别和局部像素变化，滚动查看相邻区域，核对点击前后的选中边框。模型推理可以与另一个窗口的输入交叠。两个窗口的输入始终顺序执行。默认 MCP 工具链不变。
 
 [stagebench.py](stagebench.py) 单独出题、准备素材和验收文件。引擎没有拿到目标答案、测试编号或预写动作表。任务编号只供测试器选择夹具和评分器。多轨工程使用 [MLT XML](https://www.mltframework.org/docs/mltxml/) 和 [Shotcut 工程属性](https://shotcut.org/notes/mltxml-annotations/)，因此输入格式会影响软件选择和编辑能力。源视频取自 [ImageIO](https://imageio.readthedocs.io/en/stable/user_guide/standardimages.html)，公开录音取自 [librosa 示例库](https://librosa.org/doc/latest/recordings.html)。仓库不分发这些素材或第三方程序。

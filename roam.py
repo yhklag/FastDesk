@@ -104,11 +104,18 @@ def handles(proc):
             pass
         return True
 
-    try:
-        gui.EnumWindows(visit, None)
-    except gui.error as e:
-        if e.winerror not in (18,122):
-            raise
+    for attempt in range(3):
+        wins.clear()
+        try:
+            ctypes.windll.kernel32.SetLastError(0)
+            gui.EnumWindows(visit, None)
+            break
+        except gui.error as e:
+            if e.winerror in (18, 122):
+                break
+            if e.winerror not in (2, 1400) or attempt == 2:
+                raise
+            time.sleep(0.04)
     return wins
 
 

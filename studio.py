@@ -70,6 +70,15 @@ def elect(cache, goal, names, exclude=(), memory=None, full=False):
             if v["url"].lower().endswith(".zip") and (cache / (v["digest"] + ".zip")).is_file()
         }
     )
+    rejected={}
+    for k,meta in list(installed.items()):
+        try:
+            discovery.preflight(cache/(meta["digest"]+".zip"),meta)
+        except (OSError, ValueError, discovery.zipfile.BadZipFile) as exc:
+            rejected[k]=str(exc)[:96]
+            installed.pop(k)
+    if rejected and not installed:
+        raise ValueError("No eligible archives")
     brief = {
         k: v["desc"][:110] + (" %.1fMB" % (blobsize(cache, v) / 2**20) if installed else "")
         for k, v in (installed or pool).items()
@@ -81,7 +90,7 @@ def elect(cache, goal, names, exclude=(), memory=None, full=False):
     same = previous.get("key") == key
     sel = previous if same else discovery.decide(SELECT, req, [])
     choices = {n: list(dict.fromkeys(k for k in sel["choices"][n] if k in brief))[:8] for n in sorted(names)}
-    return pool, dict(count=len(brief), catalog_size=len(pool), key=key, choices=choices, reuse=same)
+    return pool, dict(count=len(brief), catalog_size=len(pool), key=key, choices=choices, reuse=same, rejected=rejected)
 
 
 import time
@@ -112,7 +121,7 @@ def allocate(cache, options, plan, memory):
 
         def cost(k):
             mb = (cache / (options[k]["digest"] + ".zip")).stat().st_size / (1 << 20)
-            return plan["choices"][n].index(k) + min(2.5, 1.25 * math.log(mb + 0.5))
+            return plan["choices"][n].index(k) + min(0.8, 0.15 * math.log(mb + 0.5))
 
         choices.sort(key=cost)
         if plan["reuse"] and old in choices:
@@ -771,6 +780,20 @@ def learn(t):
     return dict(plan=t["plan"], software=t["software"], skills=skills)
 
 
+def document_geometry(path, frame):
+    """The high-contrast object can occupy only a narrow strip of a full frame."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as doc:
+            w, h = doc.size
+            if doc.getexif().get(274) in (5, 6, 7, 8):
+                w, h = h, w
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return frame
+    return dict(frame, pixels=[w, h], aspect="横" if w > h else "竖" if w < h else "正方")
+
+
 def resolve(goal, frames, log):
     request = dict(goal=goal, original=frames)
     for attempt in range(2):
@@ -1249,7 +1272,8 @@ def run(cache, tmp, work, goal, out, exclude, memory, mode):
                 raise ValueError("Could not bind both files")
             bound = {n: (n, p, h) for n, (k, p, h) in apps.items()}
             initial = {n: snapshot(a, log, out) for n, a in bound.items()}
-            original = {n: frame[0] for n, frame in initial.items()}
+            original = {n: document_geometry(work / n, frame[0]) for n, frame in initial.items()}
+            log["document_geometry"] = {n: data.get("pixels") for n, data in original.items()}
             future = ex.submit(timed, "reason", "both", resolve, goal, original, log)
             if mode == "serial":
                 future.result()
