@@ -67,6 +67,7 @@ The task supports read, compare, sum and absolute difference for up to three fie
 | Tool | Scope |
 | --- | --- |
 | `fastdesk_task` | Chinese objective over one or two named windows. Only an explicit 本地库存页 request can use the demo SKU lookup. |
+| `fastdesk_review` | Visually verify labelled fields across 1–4 windows. Requires local OCR and explicit permission to capture and navigate. |
 | `fastdesk_find` | Search for a heading or label through tabs and tree items without a saved profile. |
 | `fastdesk_chart` | Estimate geometry of a single simple line, bar or candle series. No numeric price extraction. |
 | `fastdesk_windows` | Read standard Win32 static text. The optional `uia` backend uses a separate agent-desktop installation. |
@@ -99,6 +100,27 @@ The task supports read, compare, sum and absolute difference for up to three fie
 
 For reconciliation, specify a unique key, a numeric field and an optional threshold. The two windows are read concurrently and checked twice. Only matching key sets can produce a total. Stored hints are optional and portable across applications. Free-form reconciliation uses local Qwen and checks the requested fields, comparison and total against the original text. It supports a limited set of Chinese conditions.
 
+### 跨窗口视觉核对
+
+`fastdesk_review` 只在明确调用时截取指定窗口的客户区。先安装 `requirements-vision.txt`。该工具用本地规则拆解中文指令，不向模型发送截图。举例时假设窗口中有一行 `Batch: 642 | Status: Approved | Amount: 126`，三个字段也可以分别出现在图片的三行里。
+
+```json
+{
+  "instruction": "各找一条 Batch=642 且 Status=Approved 的记录，读取 Amount，合计并标出超过 130 的窗口",
+  "windows": [
+    {"app": "Reader.exe", "title": "入库单"},
+    {"app": "Catalog.exe", "title": "发运单"}
+  ],
+  "remember": false
+}
+```
+
+- 替换为自己信任的 1 到 4 个窗口，建议附加进程号 `pid`。使用前确认选中标签页或目录项不会触发业务操作。该工具可能改变焦点、选中项和应用的历史记录。
+- 限一至两个相等条件、一个不含单位的数值字段。可合计、求差（最大值减最小值），可标出超过或至少达到阈值的窗口。每个窗口取搜索顺序中第一条通过验证的记录。若有多条符合条件，经验可能改变命中顺序。请用足以定位记录的条件。
+- 控件树提供候选和位置。支持一组 2 到 12 个带共同前缀的编号项，或紧贴可见图片或文档上方的标签页。点击前检查目标文字和控件快照，切换后检查选中项和内容。界面变化、遮挡或证据冲突可能阻止操作。只向目标窗口发送选择所需的鼠标消息，不提供任意坐标输入。
+- `remember` 默认关闭。开启后仅在完整任务成功时保存应用与字段组合、目标名称的哈希提示。提示只调整顺序。用新画面复核读数，编辑区还要与控件值一致。检查 `sources[].steps` 中的 `hint`、`decision` 和 `mismatch`。结果中的 `flagged` 从 1 开始计数。
+- `restore=verified` 表示已回到起始选中项且查询字段相符。`content_verified` 仅表示复原了起始字段值，原来没有明确选中项。并非所有应用状态都可恢复。只在 `status=computed` 时使用汇总，阻断时可能返回部分证据。请自行确认文档版本和来源。两次 OCR 可能产生相同错误，多个窗口的读数也非同一时刻取得。
+
 ## Models and OCR
 
 - **默认本地**。短指令和精确字段名可以直接匹配。自由表达、未知表头对齐或视觉建议需要在 PATH 中安装 Ollama 并准备 `ollama pull qwen3-vl:8b`。若模型目录自定义，请把 `OLLAMA_MODELS` 传给 MCP 服务。FastDesk 按需启动独立的本地服务。
@@ -125,6 +147,14 @@ Run desktop tests one at a time. Keep the foreground stable while running unitte
 Run `& $py -X utf8 -B real_acceptance.py` on a Simplified Chinese Windows desktop with Chinese 7-Zip File Manager, Chrome, VS Code, Notepad++ and local Qwen installed. The first three programs must be registered in Windows App Paths. Notepad++ is expected under Program Files. Check which executables those paths point to before running. The script creates an isolated desktop, a sample ZIP, three temporary text documents and disposable browser/editor profiles. It launches installed applications, which may have their own network and recent-file behavior. It opens Mouse Properties and Region without applying changes. Only use trusted installations.
 
 The script compares three separate searches with one batch using the same tabs. The first round includes probe compilation. It also restarts the MCP server between applications, changes the row and column order and verifies that new values drive the result. The fixtures expect totals of 20 for differences above 3, 23 for differences of at least 3, and 7 and 14 on the revised documents. Timing excludes launching target applications. The code is in [real_acceptance.py](real_acceptance.py).
+
+### Visual review integration test
+
+Install the vision dependencies and set `QT_BIN` to a trusted Qt directory containing `assistant.exe`, `designer.exe`, `linguist.exe` and `qhelpgenerator.exe`. The default is `Library/bin` under the Python base prefix. Run `& $py -X utf8 -B visual_acceptance.py`. Tested on a 1920 × 1080 Windows desktop with Arial Bold. Display scaling, panel layouts and OCR can affect results.
+
+[visual_acceptance.py](visual_acceptance.py) creates temporary Qt Help, Designer and translation documents. It launches the actual applications on a private desktop. They may retain preferences, caches or recent files. The server receives an instruction and window identities. No page routes, source records or expected amounts are passed as tool arguments. This is an integration test on synthetic data in three applications using a common toolkit.
+
+The test compares warmed searches with and without hints, then restarts the service and changes the batch, record positions and amounts. Former hits become draft records. It checks each extracted field, the totals (423 and 434), threshold flags and return to starting content. A missing target must block aggregation and leave the hints file unchanged. Timings include the MCP call, navigation, checks and return to starting content. They exclude application and server startup.
 
 ## Boundaries
 

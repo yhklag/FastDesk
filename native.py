@@ -114,6 +114,12 @@ class Window:
 
     def capture(self):
         from io import BytesIO
+        frame = self.capture_frame()
+        stream = BytesIO()
+        frame.save(stream, "PNG")
+        return stream.getvalue()
+
+    def capture_frame(self):
         from PIL import ImageGrab
         # The control tree can be visible before the window has painted its first frame.
         deadline = time.monotonic() + 0.6
@@ -127,9 +133,7 @@ class Window:
             low, high = gray.getextrema()
             pixels = gray.tobytes() if high - low >= 32 else None
             if pixels is not None and pixels == previous:
-                stream = BytesIO()
-                frame.save(stream, "PNG")
-                return stream.getvalue()
+                return frame
             previous = pixels
             time.sleep(0.025)
         raise RuntimeError("No stable, readable window frame")

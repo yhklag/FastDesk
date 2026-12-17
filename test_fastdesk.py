@@ -91,7 +91,7 @@ async def check_mcp():
         assert {t.name for t in tools.tools} == {"fastdesk_list", "fastdesk_run", "fastdesk_windows",
                                                "fastdesk_inspect", "fastdesk_learn", "fastdesk_explore",
                                                "fastdesk_warmup", "fastdesk_find", "fastdesk_chart",
-                                               "fastdesk_task"}
+                                               "fastdesk_task", "fastdesk_review"}
         listed = await client.call_tool("fastdesk_list", {})
         assert not listed.isError and "stock" in listed.structuredContent
         for name, inputs, expected in [demo.CASES[0], *demo.CASES]:

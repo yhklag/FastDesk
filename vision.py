@@ -13,9 +13,9 @@ _lock = threading.Lock()
 _RUNTIME = Path(os.environ["LOCALAPPDATA"]) / "FastDesk" / "cuda12"
 
 
-@lru_cache(maxsize=1)
-def _engine():
-    mode = os.environ.get("FASTDESK_OCR", "auto")
+@lru_cache(maxsize=2)
+def _engine(cpu=False):
+    mode = "cpu" if cpu else os.environ.get("FASTDESK_OCR", "auto")
     if mode not in ("auto", "cpu"):
         raise ValueError("FASTDESK_OCR must be auto or cpu")
     torch = importlib.util.find_spec("torch") if mode == "auto" else None
@@ -55,15 +55,27 @@ def _engine():
     return engine
 
 
-def recognize(image):
+def recognize(image, *, single_line=False):
     with _lock:
         start = time.perf_counter()
         engine = _engine()
-        result = engine(image)
+        # RapidOCR retains its last detection setting between calls.
+        try:
+            result = engine(image, use_det=not single_line)
+        except Exception as exc:
+            # Different document sizes can exhaust the bounded CUDA arena.
+            # Retry only inference, never the GUI action or a fresh capture.
+            if not engine._nvrtc or "BFCArena" not in str(exc):
+                raise
+            engine = _engine(cpu=True)
+            result = engine(image, use_det=not single_line)
         providers = [stage.session.session.get_providers()[0]
                      for stage in (engine.text_det, engine.text_rec)]
         rows = []
-        if result.txts:
+        if single_line and result.txts:
+            rows = [{"text": text, "score": round(float(score), 3)}
+                    for text, score in zip(result.txts, result.scores, strict=True)]
+        elif result.txts:
             for text, score, box in zip(result.txts, result.scores, result.boxes, strict=True):
                 if score >= 0.7:
                     rows.append({"text": text, "score": round(float(score), 3),

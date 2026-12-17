@@ -16,6 +16,7 @@ class UIProbe {
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, int key,
         IntPtr arg, uint flags, uint timeout, out IntPtr result);
     static IntPtr root, foreground;
+    static bool visual;
     static int pid;
     static readonly JavaScriptSerializer json = new JavaScriptSerializer();
     static readonly List<AutomationElement> nodes = new List<AutomationElement>();
@@ -83,7 +84,12 @@ class UIProbe {
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
             new PropertyCondition(AutomationElement.IsPasswordProperty, true));
+        if (visual) filter = new OrCondition(filter,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
         var cache = new CacheRequest();
+        if (visual) cache.Add(ValuePattern.ValueProperty);
         foreach (var key in new [] {AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty,
                 AutomationElement.BoundingRectangleProperty, AutomationElement.NameProperty,
                 AutomationElement.IsEnabledProperty, AutomationElement.ControlTypeProperty,
@@ -101,8 +107,9 @@ class UIProbe {
             if (info.IsPassword) throw new InvalidOperationException("Sensitive view");
             if (info.ProcessId != pid) throw new InvalidOperationException("Foreign control");
             string name = (info.Name ?? "").Trim();
-            if (name == "" || name.Length > 512) continue;
             string kind = info.ControlType.ProgrammaticName.Substring(12);
+            if (name.Length > 512 || (name == "" && (!visual ||
+                    (kind != "Edit" && kind != "Image" && kind != "Document")))) continue;
             bool nav = kind == "TreeItem" || kind == "TabItem";
             bool select = false, selected = false, expand = false;
             if (nav && info.IsEnabled) {
@@ -113,7 +120,14 @@ class UIProbe {
                     item.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true));
             }
             string id = nav ? String.Join(".", item.GetRuntimeId()) : "";
-            rows.Add(new {kind, name, id, select, selected, expand});
+            if (visual) {
+                var r = info.BoundingRectangle;
+                var box = new [] {r.X, r.Y, r.Width, r.Height};
+                string text = kind == "Edit" ? item.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string : null;
+                if (text == null || text.Length > 512 || (!text.Contains(":") && !text.Contains("：")))
+                    text = "";
+                rows.Add(new {kind, name, id, select, selected, expand, box, text});
+            } else rows.Add(new {kind, name, id, select, selected, expand});
             nodes.Add(item);
         }
         Check();
@@ -193,6 +207,26 @@ class UIProbe {
         return json.Serialize(results);
     }
 
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point point);
+    [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr h, Point point, uint flags);
+
+    // No caller-provided coordinates. The entire snapshot was checked immediately before dispatch.
+    static void ActivateVisibleItem(AutomationElement item) {
+        var r = item.Current.BoundingRectangle;
+        if (item.Current.IsOffscreen || item.Current.IsPassword || r != item.Cached.BoundingRectangle ||
+                !(item.GetCurrentPropertyValue(SelectionItemPattern.IsSelectedProperty, true) is bool))
+            throw new InvalidOperationException("Navigation target changed");
+        var pt = new Point {X=(int)(r.X + r.Width/2), Y=(int)(r.Y + r.Height/2)};
+        if (!ScreenToClient(root, ref pt) || pt.X < 0 || pt.Y < 0 || pt.X > 32767 || pt.Y > 32767 ||
+                ChildWindowFromPointEx(root, pt, 7) != root)
+            throw new InvalidOperationException("Navigation point outside target surface");
+        Check();
+        var pos = new IntPtr(pt.X | (pt.Y << 16));
+        Send(root, 0x0201, 1, pos);
+        Send(root, 0x0202, 0, pos);
+    }
+
     [MTAThread]
     static void Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -208,6 +242,7 @@ class UIProbe {
                 }
                 return;
             }
+            visual = args.Length == 4 && args[3] == "visual";
             string last = Read();
             while (true) {
                 Console.WriteLine(last);
@@ -219,9 +254,11 @@ class UIProbe {
                     var type = item.Current.ControlType;
                     Check();
                     if (!item.Current.IsEnabled || (type != ControlType.TabItem && type != ControlType.TreeItem) ||
-                            (line[0] != 's' && (line[0] != 'e' || type != ControlType.TreeItem)))
+                            (line[0] != 's' && !(visual && line[0] == 'v') &&
+                             (line[0] != 'e' || type != ControlType.TreeItem)))
                         throw new InvalidOperationException("Unsupported operation");
-                    if (!NativeSelect(item, type, line[0])) {
+                    if (line[0] == 'v') ActivateVisibleItem(item);
+                    else if (!NativeSelect(item, type, line[0])) {
                         if (line[0] == 's')
                             ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
                         else ((ExpandCollapsePattern)item.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand();

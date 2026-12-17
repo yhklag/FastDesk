@@ -32,11 +32,12 @@ def compile_probe(runner):
 
 
 @asynccontextmanager
-async def session(runner, window, *, table=False):
+async def session(runner, window, *, table=False, visual=False):
     exe = compile_probe(runner)
     foreground = gui.GetForegroundWindow()
+    mode = ["table"] if table else ["visual"] if visual else []
     proc = await asyncio.create_subprocess_exec(
-        exe, *map(str, (*window.identity, foreground)), *(["table"] if table else []),
+        exe, *map(str, (*window.identity, foreground)), *mode,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, limit=512000, creationflags=subprocess.CREATE_NO_WINDOW)
     try:

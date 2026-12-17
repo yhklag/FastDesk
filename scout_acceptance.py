@@ -99,7 +99,7 @@ def stop_python(proc):
             proc.terminate()
 
 
-def verify(*, tasks=False, real=False):
+def verify(*, tasks=False, real=False, visual=False):
     name = "FastDesk-" + uuid.uuid4().hex
     desktop = win32service.CreateDesktop(name, 0, 0x87, None)
     job = win32job.CreateJobObject(None, "")
@@ -112,23 +112,24 @@ def verify(*, tasks=False, real=False):
             start = win32process.STARTUPINFO()
             start.lpDesktop = name
             cmd = subprocess.list2cmdline([sys.executable, "-B", "-X", "utf8", __file__, name, folder,
-                                          "real" if real else "tasks" if tasks else "scout"])
+                                          "visual" if visual else "real" if real else "tasks" if tasks else "scout"])
             proc, thread, _, _ = win32process.CreateProcess(
                 None, cmd, None, None, False, subprocess.CREATE_NO_WINDOW | win32process.CREATE_SUSPENDED,
                 None, str(web.ROOT), start)
             try:
                 win32job.AssignProcessToJobObject(job, proc)
                 win32process.ResumeThread(thread)
-                if win32event.WaitForSingleObject(proc, 170000 if real else 110000) != win32event.WAIT_OBJECT_0:
+                timeout = 240000 if visual else 170000 if real else 110000
+                if win32event.WaitForSingleObject(proc, timeout) != win32event.WAIT_OBJECT_0:
                     raise RuntimeError("Isolated acceptance timed out")
                 if win32process.GetExitCodeProcess(proc):
                     raise RuntimeError((Path(folder) / "errors.txt").read_text("utf-8")[-1800:])
                 return json.loads((Path(folder) / "result.json").read_text("utf-8"))
             finally:
-                if real or win32process.GetExitCodeProcess(proc) == 259:
+                if real or visual or win32process.GetExitCodeProcess(proc) == 259:
                     win32job.TerminateJobObject(job, 1)
                     win32event.WaitForSingleObject(proc, 5000)
-                    if real:
+                    if real or visual:
                         for _ in range(50):
                             if not win32job.QueryInformationJobObject(
                                     job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]:
@@ -151,7 +152,10 @@ if __name__ == "__main__":
             raise RuntimeError("Expected the private test desktop")
         os.environ.update(TEMP=folder, TMP=folder)
         sys.stderr = sys.stdout = (Path(folder) / "errors.txt").open("x", encoding="utf-8")
-        if mode == "real":
+        if mode == "visual":
+            from visual_acceptance import worker as visual_worker
+            results = asyncio.run(visual_worker(Path(folder)))
+        elif mode == "real":
             from real_acceptance import worker as real_worker
             results = asyncio.run(real_worker(Path(folder)))
         elif mode == "tasks":
