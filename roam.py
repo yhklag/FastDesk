@@ -65,7 +65,11 @@ def launch(cache, root, info, source):
         env["PYTHONDONTWRITEBYTECODE"]="1"
         env["PYTHONPYCACHEPREFIX"]=str(home / "pycache")
         env["QT_ACCESSIBILITY"]="1"
-        env["QT_QUICK_BACKEND"]="software"
+        if info.get("native_surface"):
+            env["QSG_RHI_BACKEND"] = "d3d11"
+            env["QSG_RENDER_LOOP"] = "basic"
+        else:
+            env["QT_QUICK_BACKEND"]="software"
     return subprocess.Popen(
         [exe, source],
         env=env,
@@ -103,7 +107,7 @@ def handles(proc):
     try:
         gui.EnumWindows(visit, None)
     except gui.error as e:
-        if e.winerror != 122:
+        if e.winerror not in (18,122):
             raise
     return wins
 

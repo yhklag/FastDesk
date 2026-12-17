@@ -143,6 +143,26 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 多轨工程、音频与跨领域实测
+
+[ensemble.py](ensemble.py) 负责从目标、已授权的输入名和候选目录选择程序。它结合本地视觉模型、控件树、光学文字识别和局部像素变化，滚动查看相邻区域，核对点击前后的选中边框。模型推理可以与另一个窗口的输入交叠。两个窗口的输入始终顺序执行。默认 MCP 工具链不变。
+
+[stagebench.py](stagebench.py) 单独出题、准备素材和验收文件。引擎没有拿到目标答案、测试编号或预写动作表。任务编号只供测试器选择夹具和评分器。多轨工程使用 [MLT XML](https://www.mltframework.org/docs/mltxml/) 和 [Shotcut 工程属性](https://shotcut.org/notes/mltxml-annotations/)，因此输入格式会影响软件选择和编辑能力。源视频取自 [ImageIO](https://imageio.readthedocs.io/en/stable/user_guide/standardimages.html)，公开录音取自 [librosa 示例库](https://librosa.org/doc/latest/recordings.html)。仓库不分发这些素材或第三方程序。
+
+仅在一次性 Windows x64 测试环境运行，先读 [安全说明](SECURITY.md)。要求 Python 3.13、.NET Framework 4.x、可信的 7z.exe、本地 Ollama 及 qwen3-vl:8b 模型。通过环境变量设置 DEEPSEEK_API_KEY。只使用本程序新生成的测试目录。准备命令根据模型提名下载校验值固定的便携版，运行命令只从缓存里选择。两者均会调用付费模型。去掉两个操作开关可以只看提名。运行前审核来源和软件条款，缓存中的任何合格包都可能被启动。
+
+```powershell
+python -m pip install -r requirements-vision.txt soundfile mido
+python -B stagebench.py lab-cache trial-a --task 0 --prepare-portable
+python -B stagebench.py lab-cache trial-a --task 0 --run-portable --mode parallel --seed 5
+python -B stagebench.py lab-cache trial-c --task 2 --exclude-trial trial-a --prepare-portable
+python -B stagebench.py lab-cache trial-c --task 2 --exclude-trial trial-a --learn-from trial-a --run-portable --seed 7
+```
+
+题目 0 检查视频片段、轨道、起点、媒体引用和整段音频的倒序误差。题目 1 检查 MIDI 乐器声部和经过效果处理的录音。题目 2 检查舞台提示次序和另一文档的条件编辑。程序可能停在许可页、打不开工程或无法操作自绘控件。只把两个文件都通过检查的任务计为成功。经验仅来自已验收、写入且未出错的文件。相同目标和候选目录下，允许重新匹配成功时的菜单文字。不同任务只能参考模型提炼的规则。引用经验不保证提速，输出始终需要独立核验。
+
+比较时固定缓存、题目和种子，换用全新输出目录，交叉切换 `--mode serial` 与 `--mode parallel`，以及是否提供 `--learn-from`。保持 `--exclude-trial` 一致。每次从历史轨迹提炼经验可能略有差异。严格对照可直接向 `stagebench.trial` 传入同一份 `ensemble.learn` 结果。串行模式顺序启动程序、识别窗口、规划并执行。两种模式都可并行预热模型和编译控件桥。日志 `trace.json` 中的 `total_ms` 包括私有模型服务和程序启动、探索、编辑和停止模型服务。`summary.json` 中的 `wall_ms` 还计入桌面创建、评分和回收。都不计首次下载、夹具生成和历史经验提炼。
+
 ## 摄影图层和逐帧动画实验
 
 [studio.py](studio.py) 接收最终目标、两份交付副本、候选目录和可选经验。[canvasbench.py](canvasbench.py) 负责出题与验收。题目一要求两张照片之间的方向和明暗关系决定图层及校样的编辑结果。题目二排除首题实际使用的程序，要求动画与海报按对方的画面方向完成编辑。每次新建私有桌面，使用公开照片和实拍视频的不同取样。仅建议在一次性 Windows 测试环境运行，先读 [安全说明](SECURITY.md)。
