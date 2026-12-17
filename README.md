@@ -143,6 +143,29 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 自主发现和启动桌面软件
+
+这是一个单独运行的 Windows 实验。只使用无敏感信息的临时测试账户或虚拟机。先阅读 [安全说明](SECURITY.md)。实验会联网下载和启动第三方程序，使用已配置的 DeepSeek API，可能产生费用。应用和模型都可能出错。
+
+- [出题与验收](fieldtest.py) 创建合成图片和短草稿，按目标独立检查像素、线条连通性、文本内容、编码及原稿。验收器保存答案，执行器只收到最终目标、素材目录和允许复用的经验。测试中没有预开应用、指定候选赢家或提供点击顺序。
+- [软件发现](discovery.py) 从 [Scoop Extras 固定快照](https://github.com/ScoopInstaller/Extras/tree/1b0e9501732e1fb92f364fa2218a6d6d1bdd41e9/bucket) 中筛选便携编辑类软件，排除历史测试名单和本轮指定排除项。由模型给候选排序，启动失败可尝试下一项。只接受符合条件的 GitHub 发布 ZIP，核对清单摘要和软件包 SHA-256。不运行清单脚本或安装程序。发布方、清单内容及二进制仍需使用者信任。
+- [操作规划](wander.py) 将新启动进程的菜单、控件、画布锚点和反馈交给模型。云端超时、返回无效 JSON 或遇到服务端 5xx 时，会尝试由本地 Qwen3-VL 补这次决策。只提供有限的本地编辑动作。[窗口观测与操作](roam.py) 读取实际菜单树并派发菜单命令，使用 UI Automation、窗口消息、本地 OCR 与原生编辑控件。画布操作仅覆盖可分割的白底彩色图案和有限图像变换。[图标识别](visualtools.py) 对带绘图分组的图标调用本地 Qwen3-VL，结合控件位置和颜色采样。连续移动被忽略时，铅笔可在有落点证据后尝试逐点补画。
+- 只在验收通过后学习。换数据重新定位坐标和绑定字段。目标或结构改变时重新规划，可按控件含义重用匹配的弹窗操作。跨软件迁移仍主要是同类弹窗和字段引用，两个编辑器也可能共享底层控件。实验没有覆盖任意软件、复杂照片或任意业务规则。
+
+### 复现实验
+
+需要 Windows x64、Python 3.13、.NET Framework 4.x、Ollama 和本机已下载的 `qwen3-vl:8b`。先在进程环境中配置 `DEEPSEEK_API_KEY`。使用自己创建的空目录，禁止使用他人的缓存。输出目录必须是新路径。
+
+```powershell
+python -m pip install -r requirements-vision.txt
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B fieldtest.py field-runs field-cache --pairs 2 --seed 95173 --run-portable
+```
+
+每组重建九次临时桌面。首次无经验，复测更换批号、点位和随机数量，并与同输入无经验对照交替执行。另测新目标，排除首组软件后测旋转、复测、同数据无经验对照，以及跨软件连线与复测。若首次失败，后续不使用该条经验。每组独立学习，组间共享已校验的软件包缓存。
+
+查看 `results.json` 和每次的 `trace.json`。计时 `total_ms` 覆盖发现、缺包下载、启动、规划、操作、验收，`wall_ms` 另含创建桌面、准备素材和清理。操作规划次数不含发现请求与本地图标识别。请同时报告失败、网络波动和缓存条件。原始目录中的窗口截图和控件信息请留在本机。
+
 ## 原生桌面自主操作实验
 
 这是独立的 Windows 实验入口。[出题与评分](native_challenge.py) 在临时桌面上用虚构的仓库、翻译草稿和文本文件启动 Gitk、Qt Linguist、Notepad4。只允许写两个测试草稿。界面观测和反馈由 [panels.py](panels.py) 与 [Panel.cs](Panel.cs) 提供。[规划器](freeplan.py) 根据目标、可见控件和本地 OCR 结果生成动作，不接收应用操作脚本或标准答案。程序启动参数和评分器知道软件和文件类型。

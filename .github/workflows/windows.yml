@@ -19,7 +19,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install -r requirements.txt "Pillow>=12" "numpy>=2,<3" "opencv-python-headless>=4.10,<5"
       - run: python -m playwright install chromium --only-shell
-      - run: python -m unittest -v test_tasks test_intent test_reconcile test_fusion test_delivery test_blackbox test_freeplan test_fastdesk.EngineTests
+      - run: python -m unittest -v test_tasks test_intent test_reconcile test_fusion test_delivery test_blackbox test_freeplan test_discovery test_fastdesk.EngineTests
       - run: python -B fastdesk.py demo

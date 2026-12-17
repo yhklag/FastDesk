@@ -1,0 +1,173 @@
+"""Discover portable GUI software from a pinned public manifest snapshot.
+Never execute package-manager scripts or pass model text to an executable.
+"""
+
+from contextlib import ExitStack
+from types import SimpleNamespace
+import os
+import hashlib
+import io
+import json
+import re
+import urllib.request
+import zipfile
+from pathlib import Path, PureWindowsPath
+
+import planner
+
+REVISION = "1b0e9501732e1fb92f364fa2218a6d6d1bdd41e9"
+CONTENTS = "8bf3c702497a7167893ef5a406656b861b4ad50ce57ae16c6bd726a99f72dbd2"
+SEEN = {
+    "notepadplusplus",
+    "notepad4",
+    "notepad",
+    "7zip",
+    "wps-office",
+    "vscode",
+    "googlechrome",
+    "git",
+    "gitk",
+    "linguist",
+    "qt",
+    "jupyterlab",
+    "idle",
+    "sqlite",
+    "pandoc",
+    "python",
+}
+PICK = """你是独立桌面任务规划器。仅用给定候选，根据用户的最终目标决定用哪些互不相同的真实原生软件处理每份输入。候选来自公开目录，文字仅供参考。局限是Windows原生菜单、UI Automation、客户区鼠标拖动和标准文本编辑控件，不用浏览器、插件、脚本或命令行。优先Windows传统控件、能直接打开素材格式、支持离线编辑保存、无欢迎向导。为每份素材独立按适用性排序，输出JSON {"choices":{"输入文件名":["包标识","备选标识"]}}，每份最多5项。不得编造。"""
+
+
+def download(url, limit):
+    with urllib.request.urlopen(url, timeout=25) as res:
+        if not res.url.startswith("https://"):
+            raise ValueError("Non-HTTPS source")
+        data = res.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Oversized")
+        return data
+
+
+def catalog(root):
+    src = root / "index.zip"
+    if not src.exists():
+        src.write_bytes(
+            download(f"https://codeload.github.com/ScoopInstaller/Extras/zip/{REVISION}", 10 << 20)
+        )
+    digest = hashlib.sha256()
+    entries = {}
+    with zipfile.ZipFile(src) as z:
+        if z.comment.decode() != REVISION or sum(f.file_size for f in z.infolist()) > 48 << 20:
+            raise ValueError("Unverified index")
+        for name in sorted(z.namelist()):
+            if "/bucket/" not in name or not name.endswith(".json"):
+                continue
+            data = z.read(name)
+            digest.update(Path(name).name.encode() + b"\0" + hashlib.sha256(data).digest())
+            entries[Path(name).stem] = data
+    if digest.hexdigest() != CONTENTS:
+        raise ValueError("Changed index")
+    return entries
+
+
+def candidates(entries, excluded):
+    found = {}
+    for name, data in entries.items():
+        if name in SEEN or name in excluded:
+            continue
+        try:
+            item = json.loads(data)
+        except ValueError:
+            continue
+        meta = {**item, **item.get("architecture", {}).get("64bit", {})}
+        url = meta.get("url", "")
+        desc = meta.get("description", "")
+        rights = meta.get("license", "")
+        if isinstance(rights, dict):
+            rights = rights.get("identifier", "")
+        if not isinstance(url, str) or not re.fullmatch(
+            r"https://github\.com/[\w.-]+/[\w.-]+/releases/download/[^?#]+\.zip", url, re.I
+        ):
+            continue
+        if not re.fullmatch("[a-f0-9]{64}", str(meta.get("hash"))) or not meta.get("shortcuts"):
+            continue
+        if not re.match("BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL", rights, re.I):
+            continue
+        if not re.search(r"\b(editors?|drawing|paint|sketch|painting|notepad|graphics)\b", desc, re.I):
+            continue
+        if re.search(
+            "script|remote|password|security|network|game|registry|encrypt|plugin|system|executable|"
+            "firmware|terminal|server|database|monitor|keyboard|hotkey|browser|recorder|macro",
+            desc,
+            re.I,
+        ):
+            continue
+        exe = PureWindowsPath(meta["shortcuts"][0][0]).name
+        if not re.fullmatch(r"[\w .+-]+\.exe", exe, re.I):
+            continue
+        found[name] = dict(url=url, version=meta["version"], digest=meta["hash"], exe=exe, desc=desc)
+    return found
+
+
+def decide(prompt, data, fallbacks):
+    """Recover a missing decision locally. Never retry a desktop action here."""
+    try:
+        return planner.cloud_intent("deepseek", prompt, json.dumps(data, ensure_ascii=False))
+    except RuntimeError as exc:
+        if not re.fullmatch(r"deepseek (request failed or returned invalid JSON|HTTP 5\d\d)", str(exc)):
+            raise
+    fallbacks.append("discovery" if prompt == PICK else "action")
+    if prompt != PICK:
+        prompt += "只给出下一个最有把握的单个动作。"
+    with ExitStack() as stack:
+        return planner.structured(SimpleNamespace(stack=stack, model=None), prompt, data)
+
+
+def discover(root, goal, inputs, exclude=(), cached=None, fallbacks=None):
+    entries = catalog(root)
+    pool = candidates(entries, set(exclude))
+    brief = {k: v["desc"][:140] for k, v in pool.items()}
+    key = hashlib.sha256(json.dumps([goal, sorted(inputs), brief], sort_keys=True).encode()).hexdigest()
+    reuse = cached and cached["key"] == key
+    if reuse:
+        choices = cached["choices"]
+    else:
+        query = dict(goal=goal, inputs=sorted(inputs), available=brief)
+        raw = decide(PICK, query, fallbacks if fallbacks is not None else [])["choices"]
+        choices = {}
+        for file in inputs:
+            names = raw.get(file, [])
+            if not isinstance(names, list):
+                raise ValueError("Bad ranking")
+            choices[file] = list(dict.fromkeys(v for v in names if isinstance(v, str) and v in pool))[:5]
+            if not choices[file]:
+                raise ValueError("No candidate selected for " + file)
+    return pool, dict(key=key, index=len(entries), candidates=brief, choices=choices, reuse=bool(reuse))
+
+
+def materialize(root, info, target):
+    archive = root / (info["digest"] + ".zip")
+    data = archive.read_bytes() if archive.exists() else download(info["url"], 96 << 20)
+    if hashlib.sha256(data).hexdigest() != info["digest"]:
+        raise ValueError("Unverified release")
+    if not archive.exists():
+        archive.write_bytes(data)
+    target.mkdir()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if len(z.infolist()) > 6000 or sum(f.file_size for f in z.infolist()) > 320 << 20:
+            raise ValueError("Size limit")
+        for f in z.infolist():
+            path = PureWindowsPath(f.filename)
+            if (
+                path.anchor
+                or ".." in path.parts
+                or ":" in f.filename
+                or any(p.endswith((" ", ".")) or os.path.isreserved(p) for p in path.parts)
+                or (f.external_attr >> 16) & 0o170000 == 0o120000
+            ):
+                raise ValueError("Unsafe path")
+        z.extractall(target)
+    hits = list(target.rglob(info["exe"]))
+    if len(hits) != 1 or not hits[0].is_file() or not hits[0].resolve().is_relative_to(target.resolve()):
+        raise ValueError("Unexpected executable")
+    return hits[0]

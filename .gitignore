@@ -1,5 +1,8 @@
 # Keep local automation data and machine settings private.
 learned/
+autolab-*/
+field-runs/
+field-cache/
 .codex/
 .vscode/
 .idea/
