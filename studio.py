@@ -696,7 +696,10 @@ def point_entry(p, m, slot):
     key(m, 36)
     for i in range(gui.GetMenuItemCount(menu) + 1):
         time.sleep(0.026)
-        if user.GetMenuState(menu, slot, 1024) & 128:
+        state = user.GetMenuState(menu, slot, 1024)
+        if state & 0x803:
+            raise ValueError("Disabled or missing entry")
+        if state & 128:
             return
         key(m, 40)
     raise ValueError("Menu focus did not reach the observed row")
@@ -889,10 +892,76 @@ def regain(app, label, bridge, log):
                     )
                 )
                 if len(match) == 1:
+                    r["siblings"] = [q["name"] for q in items]
                     return [(label, "popup", r, match[0]["name"])]
             finally:
                 close_popup(p, m, r)
     return []
+
+
+def verify_direction(app, item, event, old, current, bridge, log, out, timed):
+    """Check a recovered menu against the image. Retry only reversible, local reflections."""
+    if item[1] != "popup" or item[2].get("kind") != "OCR":
+        return current
+    obs = event["observation"]
+    if obs["transform"] not in ("horizontal", "vertical", "half_turn") or obs["score"] < 0.85:
+        return current
+
+    def reversible(text):
+        return bool(
+            re.fullmatch(
+                r"(?i)(?:mirror|flip|镜像|翻转)(?: horizontal| vertical| horizontally| vertically)?",
+                seek.label(text),
+            )
+        )
+
+    if not reversible(item[-1]):
+        return current
+    names = [q for q in item[2]["siblings"] if reversible(q) and q != item[-1]]
+    check = timed(
+        "model",
+        app[0],
+        discovery.decide,
+        '对比图像得到 observed。判断目标期望的变换 horizontal 左右镜像，vertical 上下镜像。当前变换不符时，选一个不同的候选在恢复后重试。无法确定就留空。只返回 JSON {"expected":"方向","alternative":"候选原文或空"}',
+        dict(goal=event["intent"], observed=obs["transform"], attempt=item[-1], alternatives=names),
+        [],
+    )
+    required = check.get("expected")
+    if required == obs["transform"]:
+        return current
+    name = check.get("alternative")
+    if required not in ("horizontal", "vertical") or name not in names:
+        raise ValueError("Unconfirmed image direction")
+    log["events"].append(
+        dict(
+            kind="direction_mismatch",
+            name=app[0],
+            observed=obs,
+            requested=required,
+            first=item[0],
+            attempt_key=current[0]["key"],
+        )
+    )
+
+    def apply(action):
+        timed("input", app[0], execute_control, app, action, bridge)
+        time.sleep(0.2)
+        return snapshot(app, log, out)
+
+    reset = apply(item)
+    state = change(old, reset)
+    if state["transform"] != "same" or state["score"] < 0.96:
+        raise ValueError("Unverified rollback")
+    path = item[0].rsplit(" > ", 1)[0] + " > " + name
+    fresh = regain(app, path, bridge, log)
+    if len(fresh) != 1:
+        raise ValueError("Missing alternative")
+    fixed = apply(fresh[0])
+    outcome = change(old, fixed)
+    if outcome["transform"] != required or outcome["score"] < 0.85:
+        raise ValueError("Unverified retry")
+    event.update(label=path, repair=True, after=fixed[0]["key"], observation=outcome, reference=None)
+    return fixed
 
 
 def execute_control(app, item, bridge):
@@ -946,22 +1015,21 @@ def execute_control(app, item, bridge):
             close_popup(p, m, parent)
             raise ValueError("Popup changed")
         row = matches[0]
-        a, b = seek.center(m, row)
         if gui.GetClassName(m) == "#32768":
-            # Native menus also count disabled entries during keyboard navigation.
             user = ctypes.windll.user32
             menu = user.SendMessageW(ctypes.c_void_p(m), 0x1E1, 0, 0)
-            labels = []
+            slots = []
             for j in range(gui.GetMenuItemCount(menu)):
-                b = ctypes.create_unicode_buffer(240)
-                user.GetMenuStringW(menu, j, b, 240, 1024)
-                if b.value:
-                    labels.append(seek.label(b.value))
-            if labels.count(seek.label(name)) != 1:
+                caption = ctypes.create_unicode_buffer(240)
+                user.GetMenuStringW(menu, j, caption, len(caption), 1024)
+                if (
+                    seek.label(caption.value) == seek.label(name)
+                    and not user.GetMenuState(menu, j, 1024) & 0x803
+                ):
+                    slots.append(j)
+            if len(slots) != 1:
                 raise ValueError("Uncertain menu position")
-            key(m, 36)
-            for _ in range(labels.index(seek.label(name))):
-                key(m, 40)
+            point_entry(p, m, slots[0])
             key(m, 13)
         elif "bar" in parent:
             rows = child_rows(p, m, bridge)
@@ -1316,7 +1384,7 @@ def run(cache, tmp, work, goal, out, exclude, memory, mode):
                             changed=old[0]["key"] != current[0]["key"],
                             observation=change(old, current),
                         )
-                        old = current
+                        old = verify_direction(app, item, event, old, current, bridge, log, out, timed)
                     record()
                 if following and not overlap:
                     pending = request(following)

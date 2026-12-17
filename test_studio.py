@@ -153,3 +153,54 @@ class StudioTests(unittest.TestCase):
         with patch.object(discovery, "decide", return_value=response):
             result = studio.resolve("edit both", {"a": {}, "b": {}}, {"events": []})
         self.assertEqual(result["effects"], {"a": ["翻转"], "b": ["裁剪"]})
+
+    def test_focus_checks_actual_slot_not_number_of_keypresses(self):
+        from unittest.mock import Mock
+
+        user = Mock()
+        user.SendMessageW.return_value = 13
+        user.GetMenuState.side_effect = [0, 0, 128]
+        with (
+            patch.object(studio.relay, "active"),
+            patch.object(studio.ctypes, "windll") as dlls,
+            patch.object(studio.gui, "GetMenuItemCount", return_value=10),
+            patch.object(studio.time, "sleep"),
+            patch.object(studio, "key") as press,
+        ):
+            dlls.user32 = user
+            studio.point_entry(None, 1, 7)
+            self.assertEqual([v.args[1] for v in press.call_args_list], [36, 40, 40])
+            user.GetMenuState.side_effect = [3]
+            with self.assertRaises(ValueError):
+                studio.point_entry(None, 1, 7)
+
+    def test_visual_retry_requires_verified_rollback(self):
+        a = np.random.default_rng(11).integers(0, 255, (96, 96), dtype=np.uint8)
+
+        def pair(k, arr):
+            return (dict(key=k, chroma=0), arr)
+
+        original = pair("a", a)
+        wrong = pair("b", np.flipud(a))
+        corrected = pair("c", np.fliplr(a))
+        item = ("Image > Flip", "popup", dict(kind="OCR", siblings=["Flip", "Mirror", "Save"]), "Flip")
+
+        def timed(stage, *args):
+            if stage == "model":
+                return dict(expected="horizontal", alternative="Mirror")
+
+        for reset in [wrong, original]:
+            event = dict(observation=studio.change(original, wrong), intent="水平翻转")
+            with (
+                patch.object(studio, "snapshot", side_effect=[reset, corrected]),
+                patch.object(studio, "regain", return_value=[("Image > Mirror", "popup", {}, "Mirror")]),
+                patch.object(studio.time, "sleep"),
+            ):
+                args = (("test", None, 1), item, event, original, wrong, None, {"events": []}, None, timed)
+                if reset is wrong:
+                    with self.assertRaises(ValueError):
+                        studio.verify_direction(*args)
+                else:
+                    self.assertIs(studio.verify_direction(*args), corrected)
+                    self.assertTrue(event["repair"])
+                    self.assertEqual(event["observation"]["transform"], "horizontal")
