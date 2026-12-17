@@ -159,3 +159,26 @@ class EvidenceTests(unittest.TestCase):
             with patch.object(ensemble.discovery, "decide", side_effect=replies):
                 answer = ensemble.predict("x", state, {"effect": "remove second"}, [])
             self.assertEqual(bool(answer["actions"]), row == 2)
+
+    def test_in_place_checkpoint(self):
+        state = dict(view="editor", new_undo=True, items={"44": "Button Save @67,21"})
+        self.assertIsNone(ensemble.pending_save(dict(state, imported=True)))
+        self.assertIsNone(ensemble.pending_save(dict(state, view="popup")))
+        self.assertIsNone(ensemble.pending_save(dict(state, new_undo=False)))
+        self.assertEqual(ensemble.pending_save(state)["actions"], [["click", "44"]])
+        state["items"]["12"] = "Button Save @700,150"
+        self.assertIsNone(ensemble.pending_save(state))
+
+    def test_absolute_editor_binding(self):
+        target = Path("delivery/cut.test").resolve()
+        self.assertTrue(ensemble.bound_copy("*" + target.as_posix() + " - Editor", target))
+        self.assertFalse(ensemble.bound_copy(target.as_posix() + ".bak", target))
+        self.assertFalse(ensemble.bound_copy("cut.test", target))
+
+    def test_elided_bound_title(self):
+        p = Path("test_work_area/experiment_01843529/delivery/production.mlt").resolve()
+        label = "…" + p.as_posix()[-48:] + "* - Editor"
+        self.assertTrue(ensemble.bound_copy(label, p))
+        self.assertFalse(ensemble.bound_copy(label.replace("01843529", "01843528"), p))
+        self.assertFalse(ensemble.bound_copy("…delivery/production.mlt", p))
+        self.assertFalse(ensemble.bound_copy(label.replace(".mlt", ".mlt.bak"), p))

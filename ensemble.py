@@ -679,6 +679,39 @@ def draft(goal, observed, memory):
     return work
 
 
+def bound_copy(title, path):
+    full = path.resolve().as_posix().casefold()
+    visible = title.replace(chr(92), "/").casefold()
+    if re.search(re.escape(full) + r"(?=$|[ *])", visible):
+        return True
+    # Some window managers truncate long titles on the left. Require the
+    # entire displayed tail, including the trial, directory and full filename.
+    if path.parent.name != "delivery" or not visible.lstrip("* ").startswith("…"):
+        return False
+    tail = visible.lstrip("* ")[1:]
+    end = tail.find("/" + path.name.casefold())
+    if end < 0:
+        return False
+    end += 1 + len(path.name)
+    if end < len(tail) and tail[end] not in " *":
+        return False
+    suffix = tail[:end]
+    return (
+        len(suffix) >= 38
+        and suffix.endswith("/" + path.relative_to(path.parents[2]).as_posix().casefold())
+        and full.endswith(suffix)
+    )
+
+
+def pending_save(state):
+    """Find a unique in-place checkpoint after a confirmed edit to a bound copy."""
+    if state.get("imported") or state["view"] != "editor" or not state.get("new_undo"):
+        return None
+    hits = [k for k, v in state["items"].items() if re.fullmatch(r"Button (?:Save|保存) @\d+,\d+", v)]
+    if len(hits) == 1:
+        return dict(actions=[["click", hits[0]]], expect="Persist changed delivery copy", checkpoint=True)
+
+
 def predict(n, state, effect, history):
     attempts = [r["actions"] for r in history]
     stale = {v for r in history[-3:] for v in r["actions"] if r["before"] == r.get("after")}
@@ -721,6 +754,10 @@ def predict(n, state, effect, history):
         query["input_mode"] = (
             "这是导入素材，编辑完成后从界面的文件菜单进行导出，保存工程会丢失目标格式。禁止Ctrl+S。"
         )
+    if state.get("checkpoint_allowed"):
+        commit = pending_save(state)
+        if commit:
+            return commit
     if state.get("selection"):
         query = dict(objective=effect["effect"], rows=state["selection"]["rows"])
         decision = discovery.decide(
@@ -839,6 +876,15 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             break
         if op == "click":
             label = items[str(choice)][0]
+            if request.get("checkpoint"):
+                if (
+                    not data.get("checkpoint_allowed")
+                    or pending_save(data) != request
+                    or h != base
+                    or not bound_copy(gui.GetWindowText(h), work / n)
+                ):
+                    raise ValueError("Unbound save target")
+                event["checkpoint"] = True
             if (
                 h != base
                 and re.fullmatch("(?i)export|导出", label)
@@ -932,6 +978,28 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                     prior_rows=data.get("after_scroll", []),
                     message="点中后局部响应，目标对象仍在。",
                 )
+    if (
+        h == base
+        and after[0] == base
+        and (out / "inputs" / n).is_file()
+        and work.resolve() == (out / "delivery").resolve()
+    ):
+
+        def undo(d):
+            return any(re.match(r"Button (Undo|撤销)( |$)", v) for v in d["items"].values())
+
+        if undo(after[3]) and not undo(data) and after[3]["key"] != data["key"]:
+            after[3]["new_undo"] = True
+            after[3]["checkpoint_allowed"] = bool(
+                re.search("覆盖|原地更新|overwrite|in place", log["goal"], re.I)
+                and n in log["goal"]
+                and bound_copy(gui.GetWindowText(base), work / n)
+                and (event.get("removed") or data.get("selection"))
+                and (work / n).resolve().parent == work.resolve()
+                and not (work / n).is_symlink()
+                and (work / n).stat().st_nlink == 1
+                and not request.get("checkpoint")
+            )
     if data.get("original_preview"):
         after[3]["original_preview"] = data["original_preview"]
         if any(k.lower() in ("delete", "backspace") for k in event["actions"]):
