@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>FastDesk · 本地验收台</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f5f7;color:#182c35;font:16px/1.6 "Microsoft YaHei",sans-serif;margin:0}
+main{max-width:900px;margin:8vh auto;padding:22px}header{display:flex;align-items:center;justify-content:space-between;color:#08675d}
+strong{font:700 23px Segoe UI,sans-serif}h1{font-size:29px;margin-bottom:0}p{color:#53666d;margin:4px 0 25px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:18px}article{background:white;border:1px solid #dce4e6;border-radius:16px;padding:26px}
+h2{font-size:19px;margin:0 0 20px}b{color:#147e70;font:600 16px Consolas;margin-right:10px}
+label{display:block;color:#445962;font-size:14px}input,button{font:inherit;border-radius:8px;width:100%;padding:10px 12px}input{border:1px solid #b6c5ca;margin:5px 0 14px}
+button{border:none;background:#116c61;color:white;cursor:pointer}button:hover{background:#09564b}
+output{margin-top:14px;background:#e4f7f0;color:#10594d;padding:10px;display:block;border-radius:8px;word-break:break-all}
+[hidden]{display:none}small{color:#63747e;display:block;margin-bottom:22px}
+@media(max-width:670px){section{grid-template-columns:1fr}}
+</style>
+<main>
+<header><strong>FastDesk</strong><span>● 本地模拟数据</span></header>
+<h1>库存工作台</h1><p>用同一组数据对比逐步操作和连续执行。刷新页面即可重置。</p>
+<section>
+<article><h2><b>01</b>查询库存</h2>
+<label>商品编码<input id="sku" autocomplete="off" placeholder="SKU-073"></label>
+<small>可用样例有 SKU-073 和 SKU-102</small>
+<button id="lookup">查询</button><output id="result" hidden></output></article>
+<article><h2><b>02</b>准备调拨草稿</h2>
+<label>目标仓库<input id="warehouse" autocomplete="off" placeholder="杭州仓"></label>
+<label>调拨件数<input id="qty" inputmode="numeric" autocomplete="off" placeholder="12"></label>
+<button id="preview">生成预览</button><output id="draft" hidden></output></article>
+</section>
+</main>
+<script>
+const el = id => document.getElementById(id)
+function render(id, value) {
+  const box = el(id)
+  box.hidden = true
+  clearTimeout(box.timer)
+  box.timer = setTimeout(() => {box.textContent = value; box.hidden = false}, 75)
+}
+el('lookup').onclick = () => {
+  const sku = el('sku').value.trim()
+  const stock = new Map([['SKU-073',43],['SKU-102',8]]).get(sku)
+  render('result',stock === undefined ? '未找到商品' : sku + ' · 库存 ' + stock + ' 件')
+}
+el('preview').onclick = () => {
+  const w = el('warehouse').value.trim(), n = el('qty').value
+  render('draft',w && /^[1-9]\d{0,3}$/.test(n) ? w + ' · ' + n + ' 件 · 未提交' : '请检查仓库和件数')
+}
+</script>
+</html>

@@ -1,0 +1,3 @@
+-r requirements-vision.txt
+matplotlib==3.10.6
+PySide6-Essentials==6.9.2

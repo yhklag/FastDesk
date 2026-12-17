@@ -1,0 +1,11 @@
+{
+  "description": "在本地生成调拨预览，参数为 warehouse 和 qty，不会提交。",
+  "url": "demo",
+  "steps": [
+    ["fill", "#warehouse", "warehouse"],
+    ["fill", "#qty", "qty"],
+    ["click", "#preview"],
+    ["wait", "#draft:not([hidden])"],
+    ["text", "#draft"]
+  ]
+}

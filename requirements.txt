@@ -1,0 +1,4 @@
+mcp>=1.28.1,<2
+pywin32>=311
+psutil>=7,<8
+playwright==1.58.0

@@ -1,0 +1,11 @@
+{
+  "inventory": {
+    "url": "demo",
+    "buttons": ["查询", "生成预览"]
+  },
+  "lookup_window": {
+    "app": "FastDeskSample.exe",
+    "title": "FastDesk Lookup",
+    "buttons": ["查询"]
+  }
+}

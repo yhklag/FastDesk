@@ -1,0 +1,10 @@
+{
+  "description": "本地模拟库存查询，试用 SKU-073 或 SKU-102。",
+  "url": "demo",
+  "steps": [
+    ["fill", "#sku", "sku"],
+    ["click", "#lookup"],
+    ["wait", "#result:not([hidden])"],
+    ["text", "#result"]
+  ]
+}

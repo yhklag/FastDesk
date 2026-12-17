@@ -1,0 +1,14 @@
+{
+  "reports": {
+    "app": "FastDeskSample.exe",
+    "title": "FastDesk Reports",
+    "start": "数据工作台",
+    "menus": ["分析中心", "库存帮助", "库存趋势", "报表中心", "数据总览"],
+    "back": "返回",
+    "dialogs": {
+      "浏览提示": {"text": "以下均为模拟数据", "dismiss": "关闭提示"}
+    },
+    "chart": "库存分布",
+    "views": {"近七日": "周库存", "近一月": "月库存"}
+  }
+}
