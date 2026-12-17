@@ -143,6 +143,28 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 陌生软件黑箱实验
+
+[实验入口](unknown_acceptance.py) 使用临时 Chromium 浏览器环境和可信的本地命令行程序。应用名单、测试数据和评分器在执行引擎之外。启动时需要联网加载网页，使用真实网页代码，站点可用性和页面改版会影响结果。仅运行内置合成测试，切勿替换为敏感数据。
+
+```powershell
+# 在已安装 FastDesk 依赖的 Windows 环境中运行。将两个路径改为本机可信安装位置。
+$gitBin = Join-Path $env:ProgramFiles 'Git\usr\bin'
+$xz = (Get-Command xz.exe).Source
+& $py -B -X utf8 unknown_acceptance.py .\blind-run --git-bin $gitBin --xz $xz --pairs 6
+& $py -B -X utf8 unknown_acceptance.py .\spare-run --git-bin $gitBin --xz $xz --pairs 6 --replay .\blind-run
+```
+
+需要已安装的 Ollama、本地 `qwen3-vl:8b`、Playwright Chromium、Git for Windows 的工具目录和 XZ。使用新输出目录。运行前检查应用名单及可执行文件来源，不要传入不可信的工具路径。站点由第三方维护。浏览器使用新配置，禁止服务工作线程、WebSocket 和下载。初次加载只放行同源页面、脚本与样式的 GET 请求，随后切断页面网络再输入合成样本。浏览器隔离不能替代系统沙箱。
+
+- [通用输入输出](lab_ports.py) 支持单个可编辑文本框、只读结果框、有限的本地文本处理按钮和不带参数的标准输入过滤器。按钮文字仅用于安全筛选及重新定位。没有针对具体网站的选择器和点击脚本。
+- [搜索引擎](blackbox.py) 只接收目标属性、输入字节和匿名操作。先用两种带不同标识的探针观察操作效果，再按尚未满足的条件搜索真实输出。搜索器了解大小写、集合、顺序、JSON、压缩格式和校验值的语义。它不会把模型建议当作 shell 命令执行。
+- 目标要求同时交付 TXT、JSON 字符串数组、压缩后的原始 JSON 和压缩包的 SHA256。每一步都检查编号是否被丢弃或伪造。评分器另行从原始输入计算预期清单，检查顺序、前导零、重复项策略、逐字节解压结果及摘要。试验限定每次搜索 60 次候选操作，探针另外计数。
+- 每组先清空经验。复测改用无交集的新编号。对照用相同的复测输入和已打开的页面，清空经验，交替执行次序。另一次替换两个应用。经验文件只保存操作标识哈希、已测效果以及状态与选择的对应关系。结果日志含网站、按钮名称、耗时和失败尝试。
+- `--replay` 单独运行备用工具实验。主动撤下一个软件，重用换软件阶段的输入，允许引擎在缺少所需能力时自行探测备用清单。结果不能回填第一次失败的分数。
+
+The benchmark exercises actual third-party web applications and local executables using synthetic IDs. The main timing includes goal parsing, probes, planning, execution, file writes and checks. Browser launch and initial page loading are reported separately in `launch_ms`. The model process stays available across cases. This is a constrained transformation search, with no claim of general GUI mastery. Exclude run folders from commits.
+
 ## Models and OCR
 
 - **默认本地**。短指令和精确字段名可以直接匹配。自由表达、未知表头对齐或视觉建议需要在 PATH 中安装 Ollama 并准备 `ollama pull qwen3-vl:8b`。若模型目录自定义，请把 `OLLAMA_MODELS` 传给 MCP 服务。FastDesk 按需启动独立的本地服务。
