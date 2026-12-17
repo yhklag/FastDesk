@@ -138,6 +138,8 @@ def start_apps(cache, tmp, work, plan, pool, trace):
     queues = {}
     for name, ranked in plan["choices"].items():
         queues[name], scores = shortlist(cache, ranked, pool, name == plan["editable"])
+        if plan.get("bound"):
+            queues[name] = [k for k in ranked if k in scores] + [k for k in ranked if k not in scores]
         trace.setdefault("scores", {})[name] = scores
 
     def open_file(pair):
@@ -154,12 +156,20 @@ def start_apps(cache, tmp, work, plan, pool, trace):
             proc = None
             try:
                 proc = roam.launch(cache, tmp / k, item, work / name)
-                h = roam.active(proc, 5)
-                end = time.monotonic() + 4
+                title = ""
+                try:
+                    h = roam.active(proc, 5)
+                except gui.error:
+                    time.sleep(0.12)
+                    h = roam.active(proc, 5)
+                end = time.monotonic() + (1.65 if plan.get("bound") else 4)
                 while time.monotonic() < end:
                     time.sleep(0.095)
-                    h = roam.active(proc, 1)
-                    title = gui.GetWindowText(h)
+                    try:
+                        h = roam.active(proc, 1)
+                        title = gui.GetWindowText(h)
+                    except gui.error:
+                        continue
                     if re.search("download|update|下载|更新", title, re.I):
                         break
                     if (
@@ -167,10 +177,17 @@ def start_apps(cache, tmp, work, plan, pool, trace):
                     ) and gui.GetClientRect(h)[2] > 230:
                         break
                 record["title"] = roam.display(title)
-                record["class"] = gui.GetClassName(h)
+                record["class"] = roam.display(gui.GetClassName(h))[:18]
+                if (
+                    plan.get("bound")
+                    and not re.match(re.escape(Path(name).stem) + r"(?:\b|$)", title, re.I)
+                    and name.lower() not in title.lower()
+                    and not re.search("download|update|下载|更新", title, re.I)
+                ):
+                    raise ValueError("Unbound startup window")
                 return name, (k, proc, h)
             except Exception as e:
-                record["error"] = str(e)[:55] if isinstance(e, ValueError) else type(e).__name__
+                record["error"] = str(e)[:65] if isinstance(e, (ValueError, gui.error)) else type(e).__name__
                 if proc:
                     record["exit"] = proc.poll()
                     record["reason"] = str(e)[:55] if isinstance(e, RuntimeError) else ""
@@ -190,7 +207,7 @@ def visible_docs(h):
     ]
 
 
-def snapshot(proc, h, bridge, out, tag):
+def snapshot(proc, h, bridge, out, tag, *, pixels_only=False):
     frame = roam.render(proc, h)
     if gui.GetClassName(h) != "#32770":
         frame.save(out / (tag + ".png"))
@@ -207,7 +224,7 @@ def snapshot(proc, h, bridge, out, tag):
         menus = []
     doc = visible_docs(h)
     text = {}
-    for c in doc:
+    for c in ([] if pixels_only else doc):
         try:
             text[c] = native.read_value(c, 1800)
         except Exception:
@@ -454,9 +471,15 @@ def options(proc, h, root, d, state):
                 controls.append(("select", editor_row(d), "select all visible text with mouse"))
             else:
                 controls.append(("accessible", editor_row(d), "replace document"))
+        elif state.get("surface") and state.get("selected"):
+            controls.append(("type", state["surface"], "type over selection"))
         for path, cmd, enabled in d["menus"]:
             if enabled and allowed(path.split(" > ")[-1]):
-                controls.append(("menu", cmd, path))
+                if state.get("surface") and label(path.split(" > ")[-1]) in ("select all", "全选"):
+                    if not state.get("selected"):
+                        controls.append(("select", cmd, path))
+                else:
+                    controls.append(("menu", cmd, path))
     field = roam.file_edit(h, d["children"]) if h != root and started else None
     if field:
         controls.append(("destination", field, "file name"))
@@ -481,6 +504,8 @@ def options(proc, h, root, d, state):
         state.get("unreadable") or h == root and editor_row(d) and not editor_row(d)["write"]
     ):
         controls = [c for c in controls if not save_as(c[2]) and label(c[2]) not in ("file", "文件")]
+    if state.get("surface") and not state.get("edited"):
+        controls = [c for c in controls if c[0] in ("select", "type")]
     return {"c" + str(i): c for i, c in enumerate(controls)}
 
 
@@ -498,13 +523,16 @@ def act(proc, h, bridge, control, value, path, state):
             if not state.pop("selected", False) or h != roam.active(proc):
                 raise ValueError("Not selected")
             before = roam.render(proc, h)
+            receiver = h
+            if state.get("surface"):
+                receiver, _ = direct.target(proc, h, state["surface"])
             for char in value:
                 if char == "\n":
-                    gui.PostMessage(h, 256, 13, 0x1C0001)
-                    gui.PostMessage(h, 258, 13, 0x1C0001)
-                    gui.PostMessage(h, 257, 13, 0xC01C0001)
+                    gui.PostMessage(receiver, 256, 13, 0x1C0001)
+                    gui.PostMessage(receiver, 258, 13, 0x1C0001)
+                    gui.PostMessage(receiver, 257, 13, 0xC01C0001)
                 else:
-                    gui.PostMessage(h, 258, ord(char), 1)
+                    gui.PostMessage(receiver, 258, ord(char), 1)
             time.sleep(0.16)
             from PIL import ImageChops
 
@@ -527,6 +555,14 @@ def act(proc, h, bridge, control, value, path, state):
                     "Write not acknowledged. Use available mouse selection instead of repeating."
                 )
         state["edited"] = True
+    elif kind == "select" and isinstance(obj, int):
+        if (name, obj, True) not in roam.menus(h) or label(name.split(" > ")[-1]) not in (
+            "select all",
+            "全选",
+        ):
+            raise ValueError("Selection changed")
+        gui.PostMessage(h, 273, obj, 0)
+        state["selected"] = True
     elif kind == "select":
         import numpy as np
 
@@ -627,6 +663,28 @@ def rebind(memory, same, choices, state, history, suffix):
                     ]
                     if len(hits) == 1:
                         return [[hits[0], ""]]
+    elif state.get("selected"):
+        saved = [m for m in moves if m[0] == "type" and m[2] == "$content" and m[3] == suffix]
+        if len(saved) != 1:
+            return []
+    else:
+        # A native selection command can become several nested popups.
+        paths = [
+            n.split(" > ")
+            for k, n, _, ext in moves
+            if k == "select" and ext == suffix and label(n.split(" > ")[-1]) in ("select all", "全选")
+        ]
+        if len(paths) == 1:
+            opened = [label(e["label"]) for e in history if e.get("ok") and e["kind"] == "popup"]
+            parts = [label(n) for n in paths[0]]
+            if opened == parts[: len(opened)] and len(opened) < len(parts):
+                hits = [
+                    key
+                    for key, (kind, _, name) in choices.items()
+                    if kind == "popup" and label(name) == parts[len(opened)]
+                ]
+                if len(hits) == 1:
+                    return [[hits[0], ""]]
     resolved = []
     for kind, name, arg, ext in saved:
         hits = [key for key, (k, obj, n) in choices.items() if k == kind and label(n) == label(name)]
@@ -665,18 +723,19 @@ def checked_plan(info, trace):
     return reply, original
 
 
-def solve(trace, plan, apps, data, work, out, memory, bridge, runner):
+def solve(trace, plan, apps, data, work, out, memory, bridge, runner, evidence=None):
     start = time.perf_counter()
     target = plan["editable"]
     _, proc, root = apps[target]
     path = work / plan["output"]
-    evidence = {}
-    for name, (d, im) in data.items():
-        evidence[name] = read_document(d, im, trace["goal"], runner)
+    if evidence is None:
+        evidence = {n: read_document(d, im, trace["goal"], runner) for n, (d, im) in data.items()}
     runner.stack.close()
     trace["read_ms"] = ms(start)
     trace["evidence"] = evidence
     state = {}
+    if plan.get("surface"):
+        state["surface"] = plan["surface"]
     content = ""
     h = root
     d = data[target][0]
@@ -733,6 +792,12 @@ def solve(trace, plan, apps, data, work, out, memory, bridge, runner):
             trace["decisions"].append(reply)
             if not actions:
                 actions = reply["actions"]
+        if not actions and plan.get("bound") and content and choices and not state.get("saving"):
+            info["feedback"] = "交付仍未完成，上一决策没有产生动作。复核现有控件；无安全动作时仍可停止。"
+            reply = discovery.decide(ASK, info, [])
+            trace["decisions"].append(reply)
+            trace["calls"] += 1
+            actions = reply["actions"]
         if not actions:
             break
         for pair in actions[:6]:

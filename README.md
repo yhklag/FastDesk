@@ -143,6 +143,25 @@ For reconciliation, specify a unique key, a numeric field and an optional thresh
 
 The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab (web), SQLite and Pandoc command-line programs and WPS Writer via COM. The model gets the goal and column names. The test oracle stays outside the planner. It changes the inputs under a cached plan, changes the schema and requested outputs, deliberately damages one saved draft, and checks that duplicate revisions produce no output. Its three interleaved warm pairs measure the combined effect of plan and editor preference reuse. Worker startup, teardown and fixture generation are excluded. The cold run includes model loading and application startup. Its scope is limited to predefined capabilities and application adapters.
 
+## 长表与多页桌面实验
+
+[horizon.py](horizon.py) 是独立实验入口的执行引擎。[horizonbench.py](horizonbench.py) 只把最终目标、素材目录、软件目录缓存、排除名单和可选的成功经验交给它。出题、验收和执行分开。仅使用合成资料，先读 [安全说明](SECURITY.md)。实验会下载和运行第三方程序，调用付费云端推理。
+
+- 从固定版本的 Scoop Extras 目录筛选合格的 ZIP。根据目标和描述提名候选，优先尝试已有缓存的候选。检查摘要，在新 Windows 桌面运行。窗口与输入未能绑定时尝试下一候选。
+- 每次获取文档区画面和实时 UI Automation 信息。DeepSeek 选择要继续查看的窗口及动作。用本地 RapidOCR 识别重复的表格单元，用本机 Qwen3-VL 复核易混字符或图文。滚动前后比较画面、累计行号和状态栏总数。多页取证检查视觉页眉、界面页码和互异画面。
+- 允许模型探索实时提供的视图与导航命令，按反馈换动作。编辑、另存和确认沿用受限的桌面动作。通过成品验收后，下一次可按界面语义重新匹配。换软件后重新发现候选并尝试迁移菜单和文件名操作。
+- 适用范围仍有限。密集表格需要清楚的字形和有序行号，页码验证依赖可识别的页眉和控件。只支持选定的文本后缀、有限的视图操作及可验证的保存窗口。页眉读错、合并单元格、复杂非标准弹窗和不稳定程序都有可能失败。此实验没有接管日常桌面或默认 MCP 流程。
+
+在一次性 Windows x64 测试环境准备 Python 3.13、.NET Framework 4.x、Ollama 和 `qwen3-vl:8b`，通过环境变量设置 `DEEPSEEK_API_KEY`。使用单独的私有缓存和不存在的结果目录。
+
+```powershell
+python -m pip install -r requirements-vision.txt
+$env:FASTDESK_PROVIDER = "deepseek"
+python -B horizonbench.py horizon-run horizon-cache --seed 842603 --pairs 2 --run-portable
+```
+
+每组七次。首题从长日志和人员对照表生成交接单。第二题排除首题所用软件，从多页图形标记和价目表生成补货单。两组交替有无经验的先后顺序。对照时请核对实际软件版本、输入和经验匹配次数，检查 `trace.json`、成品和 `results.json`。`total_ms` 包括选型、加载、读图、决策、操作及验收，`wall_ms` 还包括桌面和进程组的创建及清理。未缓存的软件包下载可能超过单次 210 秒限时。固定种子能复现素材内容，无法固定模型选择、软件状态与运行时间。
+
 ## 跨软件文档与视觉语义实验
 
 [deskbench.py](deskbench.py) 生成测试资料，独立验收磁盘成品。[seek.py](seek.py) 收到自然语言目标、素材目录、软件包缓存和可选的排除名单与已验证经验。执行器收不到题号、标准答案、软件名要求或操作步骤。只用合成资料，先读 [安全说明](SECURITY.md)。该实验会下载和运行第三方软件，并使用付费云端推理。

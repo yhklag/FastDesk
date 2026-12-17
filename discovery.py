@@ -73,7 +73,7 @@ def catalog(root):
     return entries
 
 
-def candidates(entries, excluded, *, media=False, documents=False):
+def candidates(entries, excluded, *, media=False, documents=False, portable=False):
     found = {}
     for name, data in entries.items():
         if name in SEEN or name in excluded:
@@ -94,12 +94,19 @@ def candidates(entries, excluded, *, media=False, documents=False):
         mirror = documents and re.fullmatch(
             r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/[\w./+-]+\.zip", url, re.I
         )
-        if not (github or mirror):
+        portable_zip = portable and re.fullmatch(
+            r"https://[a-z0-9.-]+\.[a-z]{2,}/[\w./+-]+\.zip(?:\?[\w.=&-]+)?", url, re.I
+        )
+        if not (github or mirror or portable_zip):
             continue
         if not re.fullmatch("[a-f0-9]{64}", str(meta.get("hash"))) or not meta.get("shortcuts"):
             continue
         if not re.match(
-            "BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL" + ("|HPND" if documents else ""), rights, re.I
+            "BSD|GPL|LGPL|MIT|MPL|Apache|Zlib|AGPL"
+            + ("|HPND" if documents else "")
+            + ("|Freeware$|ZLIB" if portable else ""),
+            rights,
+            re.I,
         ):
             continue
         kinds = "editors?|drawing|paint|sketch|painting|notepad|graphics"
@@ -107,6 +114,8 @@ def candidates(entries, excluded, *, media=False, documents=False):
             kinds += "|photos?|images?|pdf|viewers?|sprite|illustration|audio|diagrams?"
         if documents:
             kinds += "|documents?|readers?|subtitle|spreadsheets?|csv|viewers?|journals?|charts?|data|tables?|PDF|office|books?|notes?|organizers?|converters?"
+        if portable:
+            kinds += "|log|logs|tail|logfile|notepad|spreadsheet|notebook|e-book|office|journal"
         if not re.search(r"\b(" + kinds + r")\b", desc, re.I):
             continue
         if re.search(
@@ -122,15 +131,22 @@ def candidates(entries, excluded, *, media=False, documents=False):
             continue
         found[name] = dict(url=url, version=meta["version"], digest=meta["hash"], exe=exe, desc=desc)
         if documents:
-            found[name]["limit"] = 128 << 20
+            found[name]["limit"] = (192 if portable else 128) << 20
     return found
 
 
 def decide(prompt, data, fallbacks):
-    """Recover a missing decision locally. Never retry a desktop action here."""
+    """Recover an incomplete or missing decision. Never retry a desktop action here."""
     try:
         return planner.cloud_intent("deepseek", prompt, json.dumps(data, ensure_ascii=False))
     except RuntimeError as exc:
+        if str(exc) == "deepseek incomplete response":
+            # Retry only inference, with no partial JSON carried over to the executor.
+            fallbacks.append("compact")
+            concise = (
+                prompt + "上次响应未完整返回。仅输出要求的紧凑JSON，解释字段不超过12字，完整保留数据和动作。"
+            )
+            return planner.cloud_intent("deepseek", concise, json.dumps(data, ensure_ascii=False))
         if not re.fullmatch(r"deepseek (request failed or returned invalid JSON|HTTP 5\d\d)", str(exc)):
             raise
     fallbacks.append("discovery" if prompt == PICK else "action")
@@ -240,7 +256,10 @@ def materialize(root, info, target):
         archive.write_bytes(data)
     target.mkdir()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        if len(z.infolist()) > 6000 or sum(f.file_size for f in z.infolist()) > 320 << 20:
+        if (
+            len(z.infolist()) > 6000
+            or sum(f.file_size for f in z.infolist()) > (640 if limit == 192 << 20 else 320) << 20
+        ):
             raise ValueError("Size limit")
         for f in z.infolist():
             path = PureWindowsPath(f.filename)
