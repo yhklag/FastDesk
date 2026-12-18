@@ -511,27 +511,14 @@ def main():
 
     excluded = set(k for p in a.exclude_trial for k in read(p)["software"].values())
     if not a.run_portable:
-        plan = ensemble.elect(
-            {k: v for k, v in pool.items() if k not in excluded}, GOALS[a.task], FILES[a.task]
-        )
-        packages = {k: pool[k] for choices in plan["choices"].values() for k in choices}
-        print(json.dumps(packages, indent=2))
+        available = {k: v for k, v in pool.items() if k not in excluded}
         if a.prepare_portable:
-            for name, meta in packages.items():
-                dest = ensemble.package(root / "packages", meta)
-                if dest.exists():
-                    if digest(dest) != meta["digest"]:
-                        raise ValueError("Changed archive")
-                    continue
-                try:
-                    data = discovery.download_parts(meta["url"].split("#")[0], 260 << 20)
-                except Exception as exc:
-                    print(name, type(exc).__name__, file=sys.stderr)
-                    continue
-                if hashlib.sha256(data).hexdigest() != meta["digest"]:
-                    raise ValueError("Archive hash mismatch")
-                with dest.open("xb") as f:
-                    f.write(data)
+            job = dict(goal=GOALS[a.task], names=FILES[a.task])
+            result = ensemble.prepare(root / "packages", available, [job])
+        else:
+            plan = ensemble.elect(available, GOALS[a.task], FILES[a.task])
+            result = {k: pool[k] for choices in plan["choices"].values() for k in choices}
+        print(json.dumps(result, indent=2))
         return
     if (
         sum(k not in excluded and ensemble.package(root / "packages", m).is_file() for k, m in pool.items())

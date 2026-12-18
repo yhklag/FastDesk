@@ -529,3 +529,70 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(confirm(rows, p, False))
             self.assertFalse(confirm([dict(kind="Text", name="other." + rows[0]["name"])], p, True))
             self.assertFalse(confirm(rows * 2, p, True))
+
+    def test_compiled_filter_join_and_sort(self):
+        p = ensemble.proof
+        tables = {
+            "values": [["id", "a", "b"], ["r", "9", "3"], ["s", "8.4", "2.8"], ["t", "5", "2"]],
+            "ledger": [["3", "s+r"], ["6", "s+t"], ["12", "s"]],
+        }
+        rules = {
+            "ledger": {"header": 0, "and": [[2, "allin", "values", 1]], "sort": [1, "desc", "number"]},
+            "values": {"header": 1, "and": [[["/", 2, 3], ">=", 3]]},
+        }
+        ids = p.evaluate(tables, rules)
+        self.assertEqual(ids, {"values": [1, 2, 3], "ledger": [3, 1]})
+        spec = {k: {"keep": [1]} for k in ids}
+        audit = dict(keep=ids, images={}, filters=rules)
+        changed = ensemble.reconcile_objectives(spec, audit, tables)
+        self.assertEqual(changed["ledger"]["proposed"], [1])
+        self.assertTrue(spec["ledger"]["ordered"])
+        self.assertIsNone(ensemble.selection(tables["ledger"], [3, 1]))
+        self.assertEqual(ensemble.selection(tables["ledger"], [3, 1], True), [["12", "s"], ["3", "s+r"]])
+        self.assertIsNone(ensemble.selection(tables["ledger"], [1, 1], True))
+
+    def test_no_executable_predicates_and_no_circular_joins(self):
+        p = ensemble.proof
+        rows = {"x": [["a", "1"]]}
+        for condition in ([1, "in", "x", 1], [0, "==", "a"], [1, "exec", "1"], [True, "==", "a"]):
+            with self.assertRaises(ValueError):
+                p.evaluate(rows, {"x": {"header": 0, "and": [condition]}})
+        self.assertEqual(p.fields('x,"a,b",y'), ["x", "a,b", "y"])
+        self.assertEqual(p.number("08:30"), 510)
+        with self.assertRaises(ValueError):
+            p.number("nan")
+
+    def test_clock_boundary_with_join(self):
+        p = ensemble.proof
+        tables = {"x": [["G", "08:59"], ["B", "09:00"]], "y": [["B", "yes"], ["G", "yes"], ["B", "no"]]}
+        filters = {"x": {"header": 0, "and": [[2, ">=", "09:00"]]},
+                   "y": {"header": 0, "and": [[2, "==", "yes"], [1, "in", "x", 1]]}}
+        self.assertEqual(p.evaluate(tables, filters), {"x": [2], "y": [1]})
+
+    def test_compare_actual_asymmetric_pixels(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "a.png", Path(d) / "b.png"
+            im = Image.new("RGB", (19, 8))
+            im.putpixel((0, 1), (5, 7, 9))
+            im.save(src)
+            im.transpose(Image.Transpose.ROTATE_90).save(dst)
+            self.assertFalse(ensemble.proof.image_matches(src, dst, ["cw"]))
+            self.assertTrue(ensemble.proof.image_matches(src, dst, ["ccw"]))
+
+    def test_bad_gui_package_refills_from_untried_metadata(self):
+        raw = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + bytes(88)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool = {}
+            for name, kind in (("console", 3), ("gui", 2)):
+                p = root / (name + ".zip")
+                with ensemble.zipfile.ZipFile(p, "w") as z:
+                    z.writestr("test.exe", raw + kind.to_bytes(2, "little"))
+                key = ensemble.hashlib.sha256(p.read_bytes()).hexdigest()
+                p.rename(root / (key + ".zip"))
+                pool[name] = dict(exe="test.exe", url="https://example.org/test.zip", digest=key)
+            with patch.object(ensemble, "elect", side_effect=lambda pool, *_: {"choices": {"x": [next(iter(pool))]}}):
+                result = ensemble.prepare(root, pool, [dict(goal="test", names=["x"])])
+            self.assertFalse(result["fetch"]["console"]["eligible"])
+            self.assertTrue(result["fetch"]["gui"]["eligible"])
+            self.assertEqual(len(result["rounds"]), 2)
