@@ -96,6 +96,44 @@ class MediaProofTests(unittest.TestCase):
         self.assertEqual(audit["images"]["chart.png"], ["mirror"])
         self.assertEqual(audit["retries"], 1)
 
+    def test_compound_conditions_and_singleton_branch(self):
+        sizes = {"a": dict(width=20, height=13), "b": dict(width=21, height=18)}
+        when = ["and", ["a", "width", ">", "height"], ["b", "height", "<", "a", "width"]]
+        branch = {"when": when, "then": ["ccw"], "else": ["mirror"]}
+        answer = {"images": {"a": [branch], "b": branch}}
+        with patch.object(proof.discovery, "decide", return_value=answer):
+            self.assertEqual(proof.derive("", {}, sizes)["images"], {"a": ["ccw"], "b": ["ccw"]})
+            sizes["b"]["height"] = 20
+            self.assertEqual(proof.derive("", {}, sizes)["images"], {"a": ["mirror"], "b": ["mirror"]})
+            when[0] = "or"
+            self.assertEqual(proof.derive("", {}, sizes)["images"], {"a": ["ccw"], "b": ["ccw"]})
+
+    def test_compound_condition_rejects_unknown_and_unbounded_operands(self):
+        sizes = {"a": dict(width=20, height=13)}
+        good = ["a", "width", ">", 0]
+        nested = ["or", good, good]
+        for bad in (["or", good, ["a", "height", "==", "other", "width"]],
+                    ["or", good, ["a", "height", "==", "a", "missing"]],
+                    ["and", *([good] * 5)], ["and", good, ["or", good, nested]]):
+            branch = {"when": bad, "then": ["flip"], "else": ["mirror"]}
+            with self.subTest(condition=bad), patch.object(proof.discovery, "decide",
+                                                          return_value={"images": {"a": branch}}):
+                with self.assertRaises(ValueError):
+                    proof.derive("", {}, sizes)
+
+    def test_grouped_headers_and_conditional_audio_on_complete_paragraphs(self):
+        sizes = {"track": dict(kind="audio", channels=2)}
+        for first, header, retained in (("name:X", 0, [4, 5]), ("name:", 1, [1, 2, 3, 4, 5])):
+            text = {"cards": [first, "state:no", "", "name:Y", "state:yes"]}
+            answer = {"filters": {"cards": {"header": 1 - header, "and": [[2, "==", "yes"]]}},
+                      "audio": {"track": [{"when": ["cards", "all", 1, "==", "Y"],
+                                           "then": ["swap"], "else": ["invert"]}]}}
+            with self.subTest(header=header), patch.object(proof.discovery, "decide", return_value=answer):
+                audit = proof.derive("", text, sizes)
+                self.assertEqual(audit["keep"]["cards"], retained)
+                self.assertEqual(audit["headers_adjusted"]["cards"]["detected"], header)
+                self.assertEqual(audit["audio"]["track"], ["swap"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ from pathlib import Path
 import discovery
 import proof
 import studio
+import trialedit
 
 HISTORY = studio.HISTORY | {"gifcam", "gmic-qt", "graphicsgale", "imagine", "krita", "pencil2d", "vieas"}
 
@@ -76,6 +77,13 @@ def appropriate(name, meta):
     """Gate automated nominations by medium before starting a desktop process."""
     suffix = Path(name).suffix.casefold()
     description = meta["desc"].casefold()
+    if suffix in TEXT_EXTENSIONS:
+        if re.search(r"read.only|console|command.line|terminal|viewer only", description):
+            return False
+        return bool(re.search(TEXT_EDIT, description) or re.search(
+            r"\b(?:text|csv|markdown|notes?|word processor|writing|source code|programming|ide|latex|字幕|文本)\b",
+            description,
+        ) or "multiline" in meta.get("signals", ()))
     if suffix not in RASTER | {".wav"}:
         return True
     if re.search(r"taskbar|wallpaper|registry|firmware|bootable|disk image|screenshot|screen capture|webcam|desktop capture|file manager|remote control|photo recovery", description):
@@ -84,6 +92,8 @@ def appropriate(name, meta):
         return bool(re.search(SOUND_EDIT, description)) and not re.search(
             r"tag editor|tagging|headset|interface|firmware|driver|remote|mixer control|subtitle", description
         )
+    if re.search(r"disk imaging|disk writer|flash (?:os|images)|image upload|ocr tool|image download", description):
+        return False
     return bool(re.search(
         r"image|photo|picture|graphics?|drawing|paint|raster|bitmap|pixel|animation|illustrat|texture|图像|照片|绘图",
         description,
@@ -102,23 +112,33 @@ def rank_candidates(pool, name, suggestions, memory):
         prior = history.get(key, {}).get(str(d.get("version")), {})
         score = max(1, 8 - suggestions.index(key)) if key in suggestions else 0
         if suffix in RASTER:
-            if re.search(PICTURE_EDIT, desc) or re.search(r"(?i)\(paint\)", desc):
-                score += 3
+            if re.search(r"(?i)(?:image|photo|raster|bitmap|pixel) editor\b", desc):
+                score += 5
+            elif re.search(PICTURE_EDIT, desc) or re.search(r"(?i)\(paint\)", desc):
+                score += 2
             elif re.search(PICTURE_VIEW, desc):
                 score += 1
             if "geometry" in signals:
-                score += 10 if "save" in signals else 4
+                score += 3 if "save" in signals else 1
+            if re.search(r"(?i)batch|reference|converter|viewer", desc) and not re.search(PICTURE_EDIT, desc):
+                score -= 1
+            if "save" in signals:
+                score += 1
+            if re.search(r"(?i)batch|converter", desc) and not re.search(PICTURE_EDIT, desc):
+                score -= 3
+            if re.search(r"(?i)compact|lightweight|small|fast", desc) and key in suggestions:
+                score += 1
         elif suffix == ".wav":
             score += 2 + 6 * ("waveform" in signals)
         elif suffix in TEXT_EXTENSIONS:
             if re.search(TEXT_EDIT, desc) and not re.search(r"(?i)read.only|console|command.line|terminal", desc):
                 score += 2
             if "multiline" in signals:
-                score += 5
+                score += 1
         if score == 0:
             continue
-        if d.get("single"):
-            score += 3
+        if d.get("single") and suffix not in RASTER:
+            score += 1
         for ext, stats in prior.items():
             if ext == suffix or (suffix in TEXT_EXTENSIONS and ext in TEXT_EXTENSIONS) or (suffix in RASTER and ext in RASTER):
                 weight = 1 if ext == suffix else 0.45
@@ -139,7 +159,34 @@ def signal_probe(data):
     return [label for label, words in tokens.items() if any(w in sample for w in words)]
 
 
+def resolve_choices(suggestions, pool, name):
+    """Resolve display names only when they identify exactly one eligible package."""
+    def token(value):
+        return re.sub(r"[\s._-]+", "", value.casefold())
+
+    matches = {}
+    for k, d in pool.items():
+        if not appropriate(name, d):
+            continue
+        for alias in (k, Path(d.get("exe", "")).stem):
+            if alias:
+                matches.setdefault(token(alias), set()).add(k)
+    result = []
+    for proposal in suggestions:
+        if not isinstance(proposal, str):
+            continue
+        key = proposal if proposal in pool else None
+        if not key:
+            options = matches.get(token(proposal), set())
+            if len(options) == 1:
+                key = next(iter(options))
+        if key and appropriate(name, pool[key]) and key not in result:
+            result.append(key)
+    return result
+
+
 def elect(pool, goal, names, learned=None):
+    pool = {k: d for k, d in pool.items() if any(appropriate(n, d) for n in names)}
     brief = {k: d["desc"][:104] for k, d in pool.items()}
     data = dict(goal=goal, inputs=sorted(names), available=brief)
     if any(d.get("bytes") for d in pool.values()):
@@ -153,7 +200,9 @@ def elect(pool, goal, names, learned=None):
             and caps.get(k, {}).get(str(d.get("version")), {}).get(Path(n).suffix.lower(), {}).get("written")]
         for n in names
     }
-    if same:
+    if not pool:
+        result = {}
+    elif same:
         result = prior
     elif all(proven.values()) and len({k for keys_ in proven.values() for k in keys_}) >= len(names):
         result = {"choices": proven}
@@ -168,7 +217,7 @@ def elect(pool, goal, names, learned=None):
         suggested = proposals.get(n) if isinstance(proposals, dict) else []
         if not isinstance(suggested, list):
             suggested = []
-        candidates = [k for k in suggested if isinstance(k, str) and k in pool and appropriate(n, pool[k])]
+        candidates = resolve_choices(suggested, pool, n)
         ranked = rank_candidates(pool, n, candidates, learned or {})
         if same:
             ranked = list(dict.fromkeys(candidates + ranked))
@@ -385,6 +434,11 @@ def prepare(cache, pool, goals):
                 if any(count < 3 for count in counts):
                     retry.append(spec)
             pending = retry
+    signals = {r["digest"]: r["signals"] for r in results.values() if r["eligible"]}
+    hints = cache / "signals.json"
+    if signals and not hints.exists() and not hints.is_symlink():
+        with hints.open("x", encoding="utf8") as stream:
+            json.dump(signals, stream)
     return dict(available=len(pool), rounds=rounds, fetch=results,
                 wall=round(time.monotonic() - started, 3))
 
@@ -393,10 +447,23 @@ def choose(cache, goal, names, exclude, memory, additional=None):
     pool = candidates(cache, exclude, additional)
     pool = {k: d for k, d in pool.items() if package(cache, d).is_file()}
     rejected = {}
+    # Optional, digest-keyed static hints. Never substitute them for archive verification.
+    hint_path = cache / "signals.json"
+    hints = {}
+    if hint_path.is_file() and not hint_path.is_symlink() and hint_path.stat().st_size <= 1 << 20:
+        try:
+            saved = json.loads(hint_path.read_text("utf8"))
+            if isinstance(saved, dict):
+                hints = saved
+        except (OSError, ValueError):
+            pass
 
     def screen_package(k):
         try:
-            pool[k]["signals"] = screen_release(package(cache, pool[k]), pool[k])
+            screen_release(package(cache, pool[k]), pool[k])
+            labels = hints.get(pool[k]["digest"])
+            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline")
+                                  if isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
 
@@ -740,6 +807,8 @@ def screen(app, bridge, out, idx, cache):
         im.save(path)
     dialog = h != base or not gui.IsWindowEnabled(base)
     title = gui.GetWindowText(h)
+    if reason := trialedit.rejection(title):
+        raise ValueError("Editor rejected file: " + reason)
     if re.search("(?i)license agreement|注册|update available|激活|软件协议|privacy policy|安装向导", title):
         raise ValueError("Not an editing dialog")
     try:
@@ -787,7 +856,7 @@ def screen(app, bridge, out, idx, cache):
     if blocks:
         for y, cells in blocks:
             add(cells[0][1], cells[0][0], y, "item")
-    if not dialog and not blocks:
+    if not dialog and not blocks and Path(n).suffix.lower() not in RASTER:
         for name, x, y, r, d in segments(im, headers):
             add(name + " [" + str(x) + ".." + str(r) + "]", (x + r) // 2, (y + d) // 2, "region")
     if not dialog and gui.GetMenu(h):
@@ -811,7 +880,19 @@ def screen(app, bridge, out, idx, cache):
         for label, x, y in cache[skey]:
             if label and not re.search(r"(?i)^(ctrl|shift|alt)\+", label):
                 add(label, x, y, "ocr")
-    rows_grid = read_grid(im, cache) if not dialog else []
+    previous = cache.get(("client", n))
+    if previous and previous[0] == h and not dialog and idx:
+        delta = frame_delta(previous[1], im)
+        if "rect" in delta and 0.04 < delta["percent"] < 35:
+            x0, y0, x1, y1 = delta["rect"]
+            if x1 - x0 > 58 and y1 - y0 > 34 and (x1 - x0) * (y1 - y0) < w*b*0.45:
+                left, top = max(0, x0-6), max(0, y0-6)
+                rect = (left, top, min(w, x1+7), min(b, y1+7))
+                for label, x, y in ocr(im.crop(rect)):
+                    if len(label) > 2 and not re.search(r"(?i)^(ctrl|shift|alt)\+", label):
+                        add(label, x+left, y+top, "ocr")
+    cache["client", n] = (h, im)
+    rows_grid = read_grid(im, cache) if not dialog and Path(n).suffix.lower() not in RASTER else []
     for line in rows_grid:
         add(line["index"] + " " + " ".join(line["values"])[:48], line["x"], line["y"], "row", line)
     if rows_grid and not gui.GetMenu(h):
@@ -1220,9 +1301,82 @@ def fresh_import(data):
     return any(re.match(r"(?i)^Button (?:撤销|undo).*?(导入|import)", v) for v in data["items"].values())
 
 
+def visual_step(state, ops, history):
+    """Search the observed menu graph from the last visually confirmed orientation."""
+    info = state.get("capability", {})
+    if not ops or state["view"] != "editor" or info.get("visible") not in ("source", "partial", "target"):
+        return
+    current = [] if info["visible"] == "source" else info.get("observed", ops[:info.get("matched", 0)])
+    blocked = {label for event in history if event.get("ineffective") or event.get("unexpected")
+               for label in event.get("actions", [])}
+    moves = {}
+    save = None
+    for key, label in info.get("controls", {}).items():
+        if label in blocked or not state["items"].get(key, "").startswith(("command ", "Button ", "MenuItem ")):
+            continue
+        leaf = label.split(" > ")[-1].casefold().strip()
+        if leaf in ("save", "save (original folder)", "保存"):
+            save = key
+        elif re.fullmatch(r"(?:rotate )?(?:left \(counter-clockwise\)|ccw|counter-?clockwise|left)|向左旋转|逆时针旋转90°?", leaf):
+            moves["ccw"] = key
+        elif re.fullmatch(r"(?:rotate )?(?:right \(clockwise\)|cw|clockwise|right)|向右旋转|顺时针旋转90°?", leaf):
+            moves["cw"] = key
+        elif re.fullmatch(r"rotate (?:by )?180°?|旋转180°?", leaf):
+            moves["half"] = key
+        elif re.fullmatch(r"(?:flip|mirror) horizontally?|horizontal flip|flip horizontal|左右翻转|水平翻转", leaf):
+            moves["mirror"] = key
+        elif re.fullmatch(r"(?:flip|mirror) vertically?|vertical flip|flip vertical|上下翻转|垂直翻转", leaf):
+            moves["flip"] = key
+        elif re.fullmatch(r"(?:convert to )?gr[ae]y ?scale|转为灰度", leaf):
+            moves["gray"] = key
+    if info["visible"] == "target":
+        if save and not any(e.get("commit") for e in history):
+            return dict(actions=[["click", save]], expect="Save verified preview", commit=True)
+        return
+
+    def orientation(seq):
+        # Four distinguishable corners and a color bit capture this transform group.
+        corners = Image.frombytes("L", (2, 2), bytes(range(4)))
+        for op in seq:
+            if op != "gray":
+                corners = corners.transpose(proof.TRANSFORMS[op])
+        return corners.tobytes(), "gray" in seq
+
+    goal = orientation(ops)
+    paths = [[]]
+    visited = {orientation(current)}
+    for path in paths:
+        for op in moves:
+            seq = path + [op]
+            result = orientation(current + seq)
+            if result in visited:
+                continue
+            if result == goal:
+                first = seq[0]
+                return dict(actions=[["click", moves[first]]], expect=first, probe=current + [first],
+                            final=len(seq) == 1)
+            visited.add(result)
+            paths.append(seq)
+
+
+def observe_change(before, after, event):
+    delta = frame_delta(before[1], after[1])
+    event.update(after=after[3]["key"], delta=delta)
+    old = {v[0] for v in before[2].values()}
+    new = {v[0] for v in after[2].values()}
+    evidence = dict(appeared=sorted(new - old)[:20], disappeared=sorted(old - new)[:12],
+                    changed=delta, action=event["actions"][-1:])
+    if (not evidence["appeared"] and not evidence["disappeared"] and before[0] == after[0]
+            and delta.get("percent", 0) < 0.4 and not delta.get("window_changed")
+            and not event.get("preview_verified")):
+        event["ineffective"] = True
+    after[3]["transition"] = evidence
+
+
 def predict(n, state, effect, history):
     attempts = [r["actions"] for r in history]
-    stale = {v for r in history[-3:] for v in r["actions"] if r["before"] == r.get("after")}
+    stale = {v for r in history[-5:] for v in r["actions"]
+             if r["before"] == r.get("after") or r.get("ineffective") or r.get("unexpected")}
     items = {k: v for k, v in state["items"].items() if v.split(" @")[0].split(" ", 1)[-1] not in stale}
     compact = {k: v for k, v in state.items() if k not in ("vision", "windows")}
     anchors = {k: v for k, v in items.items() if v.startswith("region ")}
@@ -1274,6 +1428,13 @@ def predict(n, state, effect, history):
         and sum(v.startswith("command") for v in items.values()) > 14
     ):
         compact["items"] = {k: v for k, v in items.items() if v.startswith("command")}
+    if effect.get("expected_audio") or effect.get("expected_pixels"):
+        direct = {k for k, v in items.items() if v.startswith("command ") and relay.persist(v[8:])
+                  and not re.search(r"(?i)\bas\b|另存", v)}
+        if direct:
+            compact["items"] = {k: v for k, v in compact["items"].items()
+                                if not re.search(r"(?i)save as|另存", v)}
+            compact["destination"] = "当前文件本身是隔离交付副本，直接保存到原文件。"
     query = dict(target=n, objective=effect, view=compact, history=attempts, latest=history[-1:] or None)
     capability = state.get("capability", {})
     if capability and state["view"] == "editor":
@@ -1395,6 +1556,9 @@ def predict(n, state, effect, history):
         compact.pop("detected_top_to_bottom", None)
     if state.get("local_export"):
         query["delivery"] = state["local_export"] + " 选择底部提交按钮即可，不改文件名。"
+    if any(r.get("ineffective") for r in history):
+        query["failed_actions"] = [r["actions"] for r in history if r.get("ineffective")]
+        query["retry"] = "前面的操作只改变了按钮外观或没有可验证变化。检查新出现的菜单和可用替代路径，不要重复无效动作。"
     answer = discovery.decide(STEP, query, [])
     if not answer.get("actions") and anchors and not history:
         answer = discovery.decide(
@@ -1408,7 +1572,8 @@ def predict(n, state, effect, history):
             warning="根据原文件绑定结果，当目标的选择方向已知时可用通用光标快捷键，不必依赖所有文本。仅判断本文件的明确目标。优先直接选择已定位的对象，尝试其他可验证的方法；不确定请停下。",
         )
         answer = discovery.decide(STEP, query, [])
-    return answer
+    # Internal proof/commit fields must not be supplied by the model.
+    return {k: answer[k] for k in ("actions", "expect") if k in answer}
 
 
 def click(app, h, actions, k):
@@ -1489,6 +1654,27 @@ def frame_delta(a, b):
         percent=round(float(mask.mean() * 100), 3),
         rect=[int(x.min()), int(y.min()), int(x.max()), int(y.max())],
     )
+
+
+def completed_save(check, original, path, ops):
+    """A nonempty file can still be open for writing. Only retry readback."""
+    import wave
+
+    for _ in range(12):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+                return False
+            before = path.stat()
+            if before.st_size > 64 << 20:
+                return False
+            ok = check(original, path, ops)
+            time.sleep(0.06)
+            after = path.stat()
+            if ok and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                return True
+        except (OSError, EOFError, wave.Error):
+            time.sleep(0.08)
+    return False
 
 
 def changed(p, initial):
@@ -1579,6 +1765,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         actions=[],
     )
     log["steps"][n].append(event)
+    if request.get("matched") == "visual" and request.get("commit"):
+        event["commit"] = True
     moves = request.get("actions") or []
     if data.get("removed") and any(str(choice).lower() in ("delete", "backspace") for op, choice in moves):
         raise ValueError("Content already gone")
@@ -1608,6 +1796,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             break
         if op == "click":
             label = items[str(choice)][0]
+            if any(e.get("ineffective") and [label] == e["actions"] for e in log["steps"][n][-3:-1]):
+                raise ValueError("Repeated ineffective control")
             if fresh_import(data) and re.match(r"(?i)^(文件|file|导出|export|保存|save)(?:[ (@]|$)", label):
                 raise ValueError("No content edit since import")
             if (
@@ -1733,6 +1923,25 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         event["written"] = True
         return None
     after = screen(app, bridge, out, len(log["steps"][n]), cache)
+    if request.get("matched") == "visual" and request.get("probe") and after[0] == base:
+        trial = request["probe"]
+        observed = after[3].setdefault("capability", {})
+        valid = picture_bound(out / "inputs" / n, after[1], trial)
+        event.update(trial=trial, preview_verified=valid)
+        if valid and observed.get("visible") not in ("source", "ambiguous"):
+            observed.update(visible="target" if request["final"] else "partial", observed=trial)
+        elif not valid and observed.get("visible") == "source":
+            event["ineffective"] = True
+        elif not valid and not observed.get("visible"):
+            # Do not continue from an imagined intermediate state.
+            for other in proof.TRANSFORMS:
+                alternative = trial[:-1] + [other]
+                if picture_bound(out / "inputs" / n, after[1], alternative):
+                    observed.update(visible="partial", observed=alternative)
+                    event["unexpected"] = alternative
+                    break
+            else:
+                raise ValueError("Unexpected canvas after trial")
     if after[3].get("capability"):
         event["visible"] = after[3]["capability"].get("visible", "unknown")
     if "shift" in request:
@@ -1856,7 +2065,7 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             event["row_feedback"] = after[3]["row_feedback"]
             if request.get("binding", {}).get("row") == cell["index"]:
                 event["applied_binding"] = request["binding"]
-    event.update(after=after[3]["key"], delta=frame_delta(im, after[1]))
+    observe_change(s, after, event)
     return after
 
 
@@ -1898,6 +2107,19 @@ def picture_bound(path, frame, ops=()):
                             else target_image.transpose(proof.TRANSFORMS[op]))
         a = np.asarray(target_image)
     b = np.asarray(frame.convert("RGB"))
+    # A full-size rendering can be verified even on smooth, low-feature material.
+    if 96 <= min(a.shape[:2]) and a.shape[0] <= b.shape[0] and a.shape[1] <= b.shape[1]:
+        small = [cv2.resize(cv2.cvtColor(x, cv2.COLOR_RGB2GRAY), None, fx=0.5, fy=0.5,
+                            interpolation=cv2.INTER_AREA) for x in (a, b)]
+        if small[0].std() > 9:
+            score = cv2.matchTemplate(small[1], small[0], cv2.TM_CCOEFF_NORMED)
+            _, best, _, (u, v) = cv2.minMaxLoc(score)
+            if best > 0.87:
+                for y in range(max(0, 2*v-2), min(2*v+3, b.shape[0]-a.shape[0]+1)):
+                    for x in range(max(0, 2*u-2), min(2*u+3, b.shape[1]-a.shape[1]+1)):
+                        view = b[y:y+a.shape[0], x:x+a.shape[1]]
+                        if np.mean(cv2.absdiff(a, view)) < 1.5:
+                            return True
     orb = cv2.ORB_create(nfeatures=1800)
     ka, da = orb.detectAndCompute(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), None)
     kb, db = orb.detectAndCompute(cv2.cvtColor(b, cv2.COLOR_RGB2GRAY), None)
@@ -1910,21 +2132,31 @@ def picture_bound(path, frame, ops=()):
     src = np.float32([ka[m.queryIdx].pt for m in hits])
     dst = np.float32([kb[m.trainIdx].pt for m in hits])
     matrix, mask = cv2.estimateAffinePartial2D(src, dst, ransacReprojThreshold=2)
-    if matrix is None or mask.sum() < max(18, 0.72 * len(hits)):
+    if matrix is None or mask.sum() < 18:
         return False
+    # At fractional zoom, strong support can coexist with many rejected edge features.
+    # Require coverage of both axes and closer whole-canvas pixel agreement in that case.
+    dense = mask.mean() < 0.72
+    if dense:
+        if mask.sum() < 60 or mask.mean() < 0.45:
+            return False
+        span = np.ptp(src[mask.ravel() != 0], axis=0)
+        if span[0] < 0.36*a.shape[1] or span[1] < 0.36*a.shape[0]:
+            return False
     scale, angle, x = matrix[0]
     y = matrix[1, 2]
     height, width = a.shape[:2]
-    if abs(angle) > 0.003 or min(width, height) * scale < 150:
+    if abs(angle) > (0.005 if dense else 0.003) or min(width, height) * scale < 150:
         return False
     if min(x, y) < -1 or x + scale * width > b.shape[1] + 1 or y + scale * height > b.shape[0] + 1:
         return False
     aligned = cv2.warpAffine(b, matrix, (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-    return float(np.mean(cv2.absdiff(a, aligned))) < 13
+    return float(np.mean(cv2.absdiff(a, aligned))) < (7 if dense else 13)
 
 
 def load_window(p, n, bridge, original=None):
     limit = time.monotonic() + 4
+    expanded = set()
     while time.monotonic() < limit:
         if p.poll() is not None:
             break
@@ -1935,6 +2167,8 @@ def load_window(p, n, bridge, original=None):
             continue
         for h in wins:
             caption = gui.GetWindowText(h)
+            if reason := trialedit.rejection(caption):
+                raise ValueError("Editor rejected file: " + reason)
             if re.search(
                 "入门指南|getting started|tip of the day|welcome|欢迎|首次启动|startup wizard", caption, re.I
             ):
@@ -1954,6 +2188,12 @@ def load_window(p, n, bridge, original=None):
             elif min(gui.GetClientRect(h)[2:]) > 460:
                 if original and picture_bound(original, roam.render(p, h)) and h in roam.handles(p):
                     return h
+                if (original and h not in expanded and gui.IsWindowEnabled(h)
+                        and gui.GetWindowLong(h, -16) & 0x10000 and not ctypes.windll.user32.IsZoomed(ctypes.c_void_p(h))):
+                    expanded.add(h)
+                    gui.ShowWindow(h, 3)
+                    time.sleep(0.18)
+                    continue
                 try:
                     with lock:
                         names = [
@@ -2263,12 +2503,14 @@ def reconcile_objectives(work, audit, supplied):
         if selection(supplied[n], work[n].get("keep"), ordered) != selection(supplied[n], ids, ordered):
             corrections[n] = dict(proposed=work[n].get("keep"), computed=ids)
             work[n].update(keep=ids, effect="按独立验算保留原始行 " + str(ids))
-    for n, ops in audit["images"].items():
-        work[n]["expected_pixels"] = ops
-        work[n]["effect"] += "。独立核验的像素目标（顺序执行）：" + ", ".join(ops)
-    for n, ops in audit.get("audio", {}).items():
-        work[n]["expected_audio"] = ops
-        work[n]["effect"] += "。独立核验的波形目标（顺序执行）：" + ", ".join(ops)
+    glossary = dict(reverse="整段按时间倒放", invert="反转信号极性", swap="交换左右声道",
+                    cw="顺时针旋转九十度", ccw="逆时针旋转九十度", half="旋转一百八十度",
+                    mirror="左右镜像", flip="上下翻转", gray="转为灰度")
+    for kind, key in (("images", "expected_pixels"), ("audio", "expected_audio")):
+        for n, ops in audit.get(kind, {}).items():
+            effects = [glossary.get(op, op) for op in ops]
+            corrections[n] = dict(proposed=work[n].get("effect"), computed=ops)
+            work[n] = {key: ops, "effect": "依次" + "，".join(effects) + "，保持原格式并原地保存副本"}
     return corrections
 
 
@@ -2346,6 +2588,10 @@ def run(tmp, x, port):
         log.update(plan=plan, software=selected, versions={k: pool[k]["version"] for k in selected.values()})
         (out / "plan.json").write_text(json.dumps(log, ensure_ascii=False), "utf8")
 
+        missing = [n for n in names if not plan["choices"].get(n)]
+        if missing:
+            log["errors"].update({n: "No compatible desktop editor" for n in missing})
+            return log
         reserved = set(selected.values())
         attempts_lock = threading.Lock()
 
@@ -2379,16 +2625,22 @@ def run(tmp, x, port):
                     log["attempts"].append(item)
                 try:
                     app = bind(n, candidate)
+                    try:
+                        item["window_class"] = gui.GetClassName(app[2])
+                        if n in texts:
+                            item["probe"] = trialedit.probe(app, texts[n], work / n)
+                            if not item["probe"].get("control"):
+                                item["probe"].update(trialedit.selection_signal(app, work / n))
+                            if item["probe"].get("trial") == "unchanged":
+                                raise ValueError("Trial edit refused")
+                        else:
+                            item["probe"] = dict(owned_window=True)
+                    except Exception:
+                        retire(n, app)
+                        raise
                     selected[n] = candidate
                     log["versions"][candidate] = pool[candidate]["version"]
                     item["bound"] = True
-                    if n in texts:
-                        try:
-                            item["probe"] = probe_editor(app, texts[n])
-                        except (OSError, gui.error, RuntimeError, ValueError):
-                            item["probe"] = dict(control=False)
-                    else:
-                        item["probe"] = dict(owned_window=True)
                     return app
                 except Exception as e:
                     last = item["error"] = str(e)[:96]
@@ -2396,16 +2648,16 @@ def run(tmp, x, port):
                     item["ended"] = seek.ms(start_at)
             with attempts_lock:
                 unused = {key: d for key, d in pool.items() if key not in reserved and appropriate(n, d)}
-            if unused and depth < 2:
-                proposed = elect(unused, goal, [n])["choices"].get(n, [])
+            if unused and depth < 1:
+                proposed = elect(unused, goal, [n], memory)["choices"].get(n, [])
                 log["runs"].append(dict(name=n, alternatives=proposed, failure=last))
                 if proposed:
                     plan["choices"].setdefault(n, []).extend(proposed)
                     return boot(n, depth=depth + 1)
             raise ValueError(last)
 
-        def retire(n):
-            a = apps.pop(n, None)
+        def retire(n, probe=None):
+            a = probe or apps.pop(n, None)
             if a:
                 _, p, h = a
                 if p.poll() is None and roam.pid(h) == p.pid:
@@ -2426,7 +2678,7 @@ def run(tmp, x, port):
                 or hashlib.sha256(original.read_bytes()).digest() != prior[n]
             ):
                 raise ValueError("Cannot restore this copy")
-            if changed(path, prior[n]):
+            if hashlib.sha256(path.read_bytes()).digest() != prior[n]:
                 shutil.copyfile(original, path)
                 if changed(path, prior[n]):
                     raise ValueError("Restore failed")
@@ -2466,7 +2718,7 @@ def run(tmp, x, port):
                         raise
                     apps[n] = a = (n, a[1], load_window(a[1], n, bridge))
                     s = timed("rebind", n, screen, a, bridge, out, 0, text_cache)
-                adjacent = timed("scroll", n, neighbors, a, s, bridge, out)
+                adjacent = None if n in sizes else timed("scroll", n, neighbors, a, s, bridge, out)
                 if adjacent:
                     s = screen(a, bridge, out, 0, text_cache)
                     s[3]["after_scroll"] = adjacent
@@ -2482,7 +2734,7 @@ def run(tmp, x, port):
                     record()
                     continue
             save(n, s)
-            if ((n in texts and not s[3].get("grid")) or n in sizes and s[3].get("capability")) and s[0] == a[2]:
+            if ((n in texts and not s[3].get("grid")) or n in sizes) and s[0] == a[2]:
                 vis[n] = ex.submit(dict)
             else:
                 if loading:
@@ -2561,6 +2813,12 @@ def run(tmp, x, port):
             history.reverse()
             if n in texts and selection(texts[n], objective.get("keep"), objective.get("ordered", False)):
                 return ex.submit(dict, keep=objective["keep"])
+            if n in pictures:
+                if not state["items"] and not state.get("capability", {}).get("visible"):
+                    return ex.submit(dict, actions=[], expect="Neither canvas nor editable controls visible")
+                proposal = visual_step(state, objective.get("expected_pixels", []), history)
+                if proposal:
+                    return ex.submit(dict, proposal, matched="visual")
             if not history:
                 locator = objective.get("locator")
                 if not isinstance(locator, str) or locator.casefold() not in objective["effect"].casefold():
@@ -2608,12 +2866,12 @@ def run(tmp, x, port):
                     )
                     if nxt is None and n in log.get("audit", {}).get("images", {}):
                         ops = log["audit"]["images"][n]
-                        confirmed = proof.image_matches(out / "inputs" / n, work / n, ops)
+                        confirmed = completed_save(proof.image_matches, out / "inputs" / n, work / n, ops)
                         log["steps"][n][-1]["pixels_verified"] = confirmed
                         if not confirmed:
                             raise ValueError("Saved pixels violate the target")
                     if nxt is None and n in log.get("audit", {}).get("audio", {}):
-                        confirmed = proof.audio_matches(out / "inputs" / n, work / n, log["audit"]["audio"][n])
+                        confirmed = completed_save(proof.audio_matches, out / "inputs" / n, work / n, log["audit"]["audio"][n])
                         log["steps"][n][-1]["samples_verified"] = confirmed
                         if not confirmed:
                             raise ValueError("Saved samples violate the target")

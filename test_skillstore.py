@@ -77,6 +77,13 @@ class SkillStoreTests(unittest.TestCase):
         self.assertEqual(skillstore.load(self.path), memory)
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
+    def test_exhaustion_teaches_negative_evidence(self):
+        self.trace.update(passed=False, steps={self.name: []}, checks={},
+                          errors={self.name: "Step budget exhausted"})
+        data = skillstore.update(self.path, self.trace, self.lesson)
+        self.assertEqual(data["skills"], [])
+        self.assertEqual(data["capabilities"]["artist"]["1.0"][".bmp"]["failed"], 1)
+
     def test_never_overwrite_unrelated_files(self):
         self.path.write_text("{}", "utf8")
         with self.assertRaises(ValueError):

@@ -68,7 +68,8 @@ def _record(memory, trace, lesson):
         start = max((i for i, e in enumerate(events) if e.get("editor")), default=0)
         written = final and any(e.get("written") and not e.get("reset_copy") for e in events[start:])
         check = trace.get("checks", {}).get(name, {}).get("ok")
-        if (name, app) in failures or (written and check is False):
+        exhausted = final and trace.get("errors", {}).get(name) == "Step budget exhausted"
+        if (name, app) in failures or (written and check is False) or exhausted:
             counts["failed"] += 1
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1

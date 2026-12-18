@@ -12,6 +12,83 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_editor_pool_checks_medium_and_unique_names(self):
+        pool = {
+            "photo": dict(desc="Photo editor", exe="Painter One.exe"),
+            "viewer": dict(desc="Image viewer", exe="Viewer.exe"),
+            "word": dict(desc="Text editor", exe="Write.exe"),
+        }
+        self.assertEqual(ensemble.resolve_choices(["PainterOne", "PHOTO", "Write"], pool, "x.png"), ["photo"])
+        self.assertEqual(ensemble.resolve_choices(["viewer", "write"], pool, "x.tsv"), ["word"])
+        pool["other"] = dict(pool["photo"])
+        self.assertEqual(ensemble.resolve_choices(["PainterOne"], pool, "x.bmp"), [])
+        self.assertFalse(ensemble.appropriate("file.csv", dict(desc="Photo viewer")))
+        self.assertFalse(ensemble.appropriate("x.png", dict(desc="Disk imaging tool")))
+
+    def test_audited_media_replaces_conflicting_instructions(self):
+        work = {"x.wav": dict(effect="invert", strategy="invert", locator="invert"),
+                "y.bmp": dict(effect="mirror")}
+        audit = dict(keep={}, images={"y.bmp": ["cw"]}, audio={"x.wav": ["reverse"]})
+        ensemble.reconcile_objectives(work, audit, {})
+        self.assertNotIn("invert", str(work["x.wav"]))
+        self.assertNotIn("mirror", str(work["y.bmp"]))
+        self.assertEqual(work["x.wav"]["expected_audio"], ["reverse"])
+
+    def test_search_observed_transforms_and_retry(self):
+        controls = {"1": "Rotate CW", "2": "Rotate CCW", "3": "Save"}
+        cap = dict(visible="source", controls=controls)
+        state = dict(view="editor", capability=cap, items={k: "Button " + v for k, v in controls.items()})
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], []))
+        result = ensemble.visual_step(state, ["half"], [])
+        self.assertFalse(result["final"])
+        self.assertEqual(result["probe"], ["cw"])
+        failed = [dict(ineffective=True, actions=["Rotate CW"])]
+        result = ensemble.visual_step(state, ["half"], failed)
+        self.assertEqual(result["probe"], ["ccw"])
+        cap.update(visible="partial", observed=["ccw"])
+        self.assertTrue(ensemble.visual_step(state, ["half"], failed)["final"])
+        cap.update(visible="target")
+        self.assertEqual(ensemble.visual_step(state, ["half"], [])["actions"], [["click", "3"]])
+        cap.update(visible="ambiguous")
+        self.assertIsNone(ensemble.visual_step(state, ["half"], []))
+
+    def test_fractional_zoom_requires_distributed_inliers(self):
+        import numpy as np
+
+        rng = np.random.default_rng(416)
+        image = Image.fromarray(rng.integers(0, 255, (85, 103, 3), dtype=np.uint8)).resize((410, 340))
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "photo.png"
+            image.save(p)
+            frame = Image.new("RGB", (500, 550), "gray")
+            rotated = image.transpose(Image.Transpose.ROTATE_270)
+            frame.paste(rotated.resize((306, 369)), (60, 70))
+            # A low support ratio alone is insufficient for accepting a wrong angle.
+            self.assertFalse(ensemble.picture_bound(p, frame, ["ccw"]))
+            self.assertFalse(ensemble.picture_bound(p, frame, ["mirror"]))
+            self.assertTrue(ensemble.picture_bound(p, frame, ["cw"]))
+
+    def test_partial_save_retries_readback_only(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(ensemble.time, "sleep"):
+            p = Path(root) / "output"
+            p.write_bytes(b"in progress")
+            with patch.object(ensemble.proof, "image_matches", side_effect=[OSError("truncated"), False, True]) as check:
+                self.assertTrue(ensemble.completed_save(check, None, p, []))
+                self.assertEqual(check.call_count, 3)
+            self.assertFalse(ensemble.completed_save(lambda *a: False, None, p, []))
+            self.assertEqual(p.read_bytes(), b"in progress")
+
+    def test_menu_feedback_excludes_hover_only(self):
+        frame = Image.new("RGB", (100, 100))
+        before = (12, frame, {"0": ("Tools",)}, {"key": "a"})
+        after = (12, frame, {"0": ("Tools",), "1": ("View",)}, {"key": "b"})
+        event = dict(actions=["Tools"])
+        ensemble.observe_change(before, after, event)
+        self.assertEqual(after[3]["transition"]["appeared"], ["View"])
+        self.assertNotIn("ineffective", event)
+        ensemble.observe_change(after, after, event)
+        self.assertTrue(event["ineffective"])
+
     def test_lattice_and_thin_traces(self):
         for paper, rule in ((241, 149), (91, 158)):
             im = Image.new("L", (530, 200), paper)
