@@ -127,6 +127,10 @@ def _extra_breaks(actual, expected):
     return len(expected) > 1 and actual[::2] == expected and actual[1::2] == [""] * (len(expected) - 1)
 
 
+def _missing_breaks(actual, expected):
+    return 0 < len(actual) < len(expected) and "".join(actual) == "".join(expected)
+
+
 def try_native(app, state, rows, expected, path, steps):
     """Replace only after visual selection feedback. Accept only stable disk readback."""
     import ensemble as engine
@@ -157,8 +161,13 @@ def try_native(app, state, rows, expected, path, steps):
         raise ValueError("Stale native copy")
     preferred = state[3].get("prefer_soft_break")
     separators = ("shift+enter", "enter") if preferred else ("enter", "shift+enter")
-    for enter in separators:
+    slower = False
+    for turn, enter in enumerate(separators):
+        if slower:
+            enter = separators[0]
         event = dict(before=state[3]["key"], actions=[], method="native", separator=enter)
+        if slower:
+            event["strategy"] = "paced line boundaries"
         steps.append(event)
 
         def key(k):
@@ -169,7 +178,11 @@ def try_native(app, state, rows, expected, path, steps):
             validate()
             return engine.roam.render(proc, root)
 
-        for select in ("ctrl+a", "ctrl+shift+end"):
+        shortcuts = ("ctrl+a", "ctrl+shift+end")
+        if state[3].get("alternative_selection"):
+            shortcuts = shortcuts[::-1]
+            event["strategy"] = "alternate selection from prior failure"
+        for select in shortcuts:
             key("ctrl+home")
             initial = frame()
             key(select)
@@ -181,14 +194,17 @@ def try_native(app, state, rows, expected, path, steps):
         else:
             event["selection_unconfirmed"] = True
             key("ctrl+home")
-            if enter == separators[0]:
+            if turn == 0:
                 return False
             raise ValueError("Lost selection on retry")
 
         focus = engine.focus_child(proc, root)
         for index, line in enumerate(expected):
             if index:
+                time.sleep(0.09 if slower else 0.012)
                 key(enter)
+                if slower:
+                    time.sleep(0.06)
             body = line.encode("utf-16-le")
             for j in range(0, len(body), 2):
                 if j % 96 == 0:
@@ -214,7 +230,11 @@ def try_native(app, state, rows, expected, path, steps):
                     event.update(written=True, verified=True)
                     return True
         event.update(mismatch=True, altered=actual != rows, observed_lengths=[len(s) for s in actual[:80]])
-        if enter == separators[0] and _extra_breaks(actual, expected):
+        if turn == 0 and _missing_breaks(actual, expected):
+            event["reason"] = "missing line breaks"
+            slower = True
+            continue
+        if turn == 0 and _extra_breaks(actual, expected):
             event["reason"] = "extra line breaks"
             continue
         raise ValueError("Native text readback mismatch")

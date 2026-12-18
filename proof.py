@@ -218,7 +218,12 @@ def evaluate(tables, rules):
         if len(ids) == head:
             raise ValueError("No remaining records")
         if spec.get("sort"):
-            by, order, kind = spec["sort"]
+            sort = spec["sort"]
+            if isinstance(sort, list) and len(sort) == 1 and isinstance(sort[0], list):
+                sort = sort[0]
+            if not isinstance(sort, list) or len(sort) != 3:
+                raise ValueError("Expected one sort key")
+            by, order, kind = sort
             if order not in ("asc", "desc") or kind not in ("number", "text"):
                 raise ValueError("Invalid ordering")
 
@@ -262,6 +267,69 @@ def audio_info(path):
             return dict(kind="audio", channels=channels, rate=rate, bits=width * 8, frames=frames)
     except (wave.Error, ValueError, RuntimeError, EOFError, OSError):
         return None
+
+
+def waveform_preview(path, frame):
+    """Estimate playback direction from full-wave peaks. This cannot prove identity or a save."""
+    import cv2
+    import numpy as np
+
+    info = audio_info(path)
+    if (not info or info["channels"] != 1 or info["bits"] != 16
+            or not 256 <= info["frames"] <= 2_000_000 or not isinstance(frame, Image.Image)
+            or min(frame.size) < 16 or max(frame.size) > 4096 or frame.width * frame.height > 4_000_000):
+        return {}
+    try:
+        with wave.open(str(path), "rb") as sound:
+            samples = np.frombuffer(sound.readframes(info["frames"]), "<i2").astype(np.float32)
+    except (OSError, EOFError, ValueError, wave.Error):
+        return {}
+    if len(samples) != info["frames"] or not np.ptp(samples):
+        return {}
+    rgb = frame.convert("RGB")
+    preview = rgb.resize((frame.width // 3, frame.height // 3), Image.Resampling.NEAREST)
+    colors = preview.getcolors(65536)
+    image = np.asarray(rgb)
+    scores = np.zeros(2)
+    remaining = 32
+    # Merge short gaps in the waveform but measure the original ink, not the dilated mask.
+    for count, color in sorted(colors or [], reverse=True)[:30]:
+        if count < 50 or max(color) - min(color) < 24:
+            continue
+        mask = cv2.inRange(image, tuple(k - 4 for k in color), tuple(k + 4 for k in color))
+        merged = cv2.dilate(mask, np.ones((3, 5), np.uint8))
+        contours = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        if len(contours) > 512:
+            continue
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            if w < 80 or h < 16 or w < h or w > len(samples):
+                continue
+            area = mask[y+1:y+h-1, x+2:x+w-2] > 0
+            occupied = area.any(0)
+            if occupied.mean() < 0.65:
+                continue
+            heights = (h - 2 - area.argmax(0) - area[::-1].argmax(0)) * occupied
+            if heights.std() < 4:
+                continue
+            if not remaining:
+                return {}
+            remaining -= 1
+            edges = np.arange(w - 4) * len(samples) // (w - 4)
+            span = np.maximum.reduceat(samples, edges) - np.minimum.reduceat(samples, edges)
+            if span.std() < 2:
+                continue
+            # Average exact and three-column correlations to tolerate antialiasing.
+            profiles = np.stack([heights, span, span[::-1]])
+            smooth = profiles[:, :-2] + profiles[:, 1:-1] + profiles[:, 2:]
+            if smooth.std(axis=1).min() == 0:
+                continue
+            similarity = (np.corrcoef(profiles) + np.corrcoef(smooth))[0, 1:] / 2
+            scores = np.maximum(scores, similarity)
+    if max(scores) < 0.8 or abs(scores[0] - scores[1]) < 0.25:
+        return {}
+    return dict(visible="source" if scores[0] > scores[1] else "reversed",
+                forward=round(float(scores[0]), 3), backward=round(float(scores[1]), 3))
 
 
 def audio_ops(ops, channels):

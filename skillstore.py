@@ -14,7 +14,7 @@ _COUNTS = ("bound", "unbound", "written", "failed", "uncertain")
 _CAUSES = {
     "format": r"rejected file|unsupported|read.only",
     "startup": r"no editor window|already running|archive",
-    "binding": r"binding|unbound|active editor|focus",
+    "binding": r"binding|unbound|active editor|focus|stale window|another path",
     "selection": r"selection|trial edit|buffer",
     "effect": r"canvas|pixels|samples|content transformation",
     "commit": r"readback|mismatch|unexpected text|save|destination",

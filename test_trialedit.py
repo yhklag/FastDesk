@@ -12,6 +12,52 @@ import ensemble
 import trialedit
 
 
+class ImportTests(unittest.TestCase):
+    def test_import_requires_scoped_medium_and_file_identity(self):
+        for label, ext in (("Add Audio Files...", ".wav"), ("添加图像文件", ".png"), ("Open", ".bmp")):
+            self.assertTrue(ensemble.import_offer(label, ext))
+        for label in ("Open Project", "Open URL", "Add Folder", "Load Image...", "Record", "Save"):
+            self.assertFalse(ensemble.import_offer(label, ".wav"))
+        path = Path("delivery/x.wav")
+        row = dict(enabled=True, kind="DataItem", name=str(path))
+        self.assertTrue(ensemble.file_visible([row], path))
+        self.assertFalse(ensemble.file_visible([dict(row, kind="MenuItem")], path))
+        self.assertFalse(ensemble.file_visible([row, dict(row, name="other/x.wav")], path))
+        self.assertFalse(ensemble.file_visible([dict(row, enabled=False)], path))
+
+    def test_fallback_inference_gets_relevant_causes_only(self):
+        learned = {"capabilities": {"private-editor": {"1": {
+            ".tsv": dict(evidence={"selection": 1, "soft_break": 2}), ".png": dict(evidence={"effect": 1})}}}}
+        pool = {"editor": dict(desc="Text editor", version="1")}
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {}}) as decide:
+            ensemble.elect(pool, "edit", ["x.csv"], dict(learned, retry=["binding"]))
+        data = decide.call_args.args[1]
+        self.assertEqual(data["observed_failures"], {"x.csv": {"selection": 1}})
+        self.assertEqual(data["current_failures"], ["binding"])
+        self.assertNotIn("private-editor", str(data))
+
+    def test_download_helper_in_nested_archive(self):
+        for member in (r"bin\ARIA2C.EXE", "tools/wget.exe", "x/yt-dlp_x64.exe"):
+            with self.assertRaisesRegex(ValueError, "download client"):
+                ensemble.check_helpers([member])
+        ensemble.check_helpers(["readme.aria2c.exe.txt", "open.exe"])
+
+    def test_release_description_requires_matching_digest_and_executable(self):
+        meta = dict(desc="Tool", exe="tool.exe", digest="a"*64)
+        with patch.object(ensemble, "catalog", side_effect=lambda *_: {"tool": meta.copy()}):
+            for changed in (dict(exe="other.exe"), dict(digest="b"*64), {}):
+                extra = meta | dict(desc="audio editor") | changed
+                item = ensemble.candidates(None, [], {"tool": extra})["tool"]
+                self.assertEqual("audio editor" in item["desc"], not changed)
+
+    def test_selected_option_cannot_be_reused_after_context_change(self):
+        with patch.object(ensemble.relay, "active"), patch.object(ensemble, "effect_options", return_value=[]), \
+                patch.object(ensemble.relay.native, "send") as send:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                ensemble.select_effect(None, 1, "Reverse", (2, 3))
+            send.assert_not_called()
+
+
 class RejectionTests(unittest.TestCase):
     def test_title_vetoes(self):
         for title, reason in (
@@ -155,6 +201,25 @@ class NativeTests(unittest.TestCase):
 
     def run_native(self):
         return trialedit.try_native(self.app, self.state, self.rows, self.kept, self.path, self.steps)
+
+    def test_previous_selection_failure_tries_other_shortcut_first(self):
+        self.state[3]["alternative_selection"] = True
+        self.assertTrue(self.run_native())
+        self.assertEqual(self.steps[0]["actions"][:2], ["ctrl+home", "ctrl+shift+end"])
+
+    def test_missing_breaks_pace_only_when_content_agrees(self):
+        self.assertFalse(trialedit._missing_breaks(["ABX"], ["AB", "CD"]))
+
+        def respond(app, keys, event):
+            event["actions"].extend(keys)
+            if keys == ["ctrl+s"]:
+                sep = "\n" if event.get("strategy") else ""
+                self.path.write_text(sep.join(self.kept), "utf8")
+
+        with patch.object(ensemble, "guarded_input", side_effect=respond):
+            self.assertTrue(self.run_native())
+        self.assertEqual(self.steps[-1]["strategy"], "paced line boundaries")
+        self.assertEqual(self.steps[0]["separator"], self.steps[-1]["separator"])
 
     def test_observed_paragraph_expansion_selects_alternative(self):
         self.assertTrue(self.run_native())

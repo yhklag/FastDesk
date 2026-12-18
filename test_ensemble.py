@@ -833,3 +833,80 @@ class EvidenceTests(unittest.TestCase):
             ensemble.package(path, info).write_bytes(b"modified")
             with self.assertRaisesRegex(ValueError, "Changed portable"):
                 ensemble.unpack(path, info, path / "worker")
+
+
+class TextRecoveryTests(unittest.TestCase):
+    def exercise(self, first, *, mode="parallel", blocked=False, title="sheet.csv"):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+
+        name = "sheet.csv"
+        source, expected = ["n", "5"], ["n,squared", "5,25"]
+        ids = [1, 2]
+        audit = dict(keep={name: ids}, filters={name: {}}, images={}, rows={name: expected})
+        pool = {k: dict(version="1", desc="Text editor") for k in ("a", "b")}
+        plan = dict(choices={name: ["a", "b"]}, reused=False)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for folder in ("inputs", "delivery"):
+            (root / folder).mkdir()
+            (root / folder / name).write_text("\n".join(source), "utf8")
+
+        def screen(app, *args):
+            h = app[2]
+            state = first if h == 7 and first and (blocked or not shown) else "editor"
+            shown.append(state)
+            info = dict(key=str(len(shown)), title=name, items={}, view="popup" if state == "popup" else "editor")
+            if state == "grid":
+                info["grid"] = [{"index": "1"}]
+            return (9 if state == "popup" else h, None, {}, info)
+
+        def commit(app, state, rows, keep, path, *args):
+            self.assertEqual(state[0], app[2])
+            self.assertEqual((rows, keep, state[3]["computed_rows"]), (source, ids, expected))
+            path.write_text("\n".join(expected), "utf8")
+
+        shown = []
+        with ExitStack() as stack:
+            def mock(obj, key, **kwargs):
+                return stack.enter_context(patch.object(obj, key, **kwargs))
+
+            mock(ensemble.roam, "private_desktop")
+            mock(ensemble.panels, "build")
+            mock(ensemble.panels, "Bridge")
+            mock(ensemble, "ocr")
+            mock(ensemble, "draft", return_value={name: {}})
+            mock(ensemble.proof, "derive", return_value=audit)
+            mock(ensemble, "choose", return_value=(pool, plan, {name: "a"}))
+            mock(ensemble, "start", return_value=(Mock(), 0))
+            mock(ensemble, "load_window", side_effect=[7, 8])
+            mock(ensemble.gui, "GetClassName", return_value="Test")
+            mock(ensemble.gui, "GetWindowText", side_effect=lambda h: title if h == 7 else name)
+            mock(ensemble.gui, "IsWindowEnabled", return_value=True)
+            mock(ensemble.relay, "active")
+            mock(ensemble, "target", side_effect=lambda p, h: 9 if blocked and h == 7 else h)
+            mock(ensemble, "matching_editor", return_value=None)
+            probe = mock(ensemble.trialedit, "probe", return_value={"control": True})
+            mock(ensemble, "neighbors", return_value=[])
+            mock(ensemble, "screen", side_effect=screen)
+            mock(ensemble, "observe", return_value={})
+            mock(ensemble, "predict", return_value={"actions": []})
+            action = mock(ensemble, "act", side_effect=ValueError("Unsafe fallback"))
+            write = mock(ensemble, "text_commit", side_effect=commit)
+            req = dict(names=[name], work=str(root / "delivery"), goal="square", cache=str(root), mode=mode, exclude=[])
+            result = ensemble.run(root, req, None)
+            self.assertEqual(result["errors"], {})
+            action.assert_not_called()
+            write.assert_called_once()
+            self.assertEqual(result["verified_rows"], {name: True})
+            return write.call_args.args[0][2], probe.call_count
+
+    def test_popup_closes_before_edit(self):
+        self.assertEqual(self.exercise("popup"), (7, 1))
+
+    def test_blocked_modal_switches_and_reprobes(self):
+        self.assertEqual(self.exercise("popup", mode="serial", blocked=True), (8, 2))
+
+    def test_grid_and_changed_filename_never_receive_text(self):
+        self.assertEqual(self.exercise("grid"), (8, 2))
+        self.assertEqual(self.exercise("editor", title="other.csv"), (8, 2))
+        self.assertEqual(self.exercise("editor", title=r"Z:\another\sheet.csv"), (8, 2))

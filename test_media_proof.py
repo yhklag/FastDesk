@@ -82,11 +82,45 @@ class MediaProofTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     proof.derive("cost =evil id", source, {})
 
+    def test_parse_singleton_order_without_losing_additional_sort_keys(self):
+        spec = {"header": 0, "and": [], "sort": [[2, "asc", "number"]]}
+        rows = {"data": [["A", "5"], ["B", "1"]]}
+        self.assertEqual(proof.evaluate(rows, {"data": spec}), {"data": [2, 1]})
+        spec["sort"].append([1, "desc", "text"])
+        with self.assertRaises(ValueError):
+            proof.evaluate(rows, {"data": spec})
+
     def test_retry_cannot_drop_failed_input(self):
         bad = {"header": 0, "and": [], "compute": {"replace": 2, "expr": ["/", 1, "0"]}}
         with patch.object(proof.discovery, "decide", side_effect=[{"filters": {"x": bad}}, {}]):
             with self.assertRaisesRegex(ValueError, "Cannot validate"):
                 proof.derive("", {"x": ["1 0", "2 0"]}, {})
+
+    def test_waveform_preview_both_directions_and_distractors(self):
+        import random
+
+        rng = random.Random(4)
+        peaks = [rng.randint(3, 40) for _ in range(240)]
+        frame = Image.new("RGB", (300, 120), "white")
+        for x, value in enumerate(peaks, 30):
+            frame.paste("navy", (x, 60 - value, x + 1, 60 + value))
+        rows = [(s * p * 400,) for p in peaks for s in (1, -1, 1, -1)]
+        write_wave(self.src, rows)
+        self.assertEqual(proof.waveform_preview(self.src, frame)["visible"], "source")
+        flipped = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        self.assertEqual(proof.waveform_preview(self.src, flipped)["visible"], "reversed")
+        both = Image.new("RGB", (300, 240))
+        both.paste(frame)
+        both.paste(flipped, (0, 120))
+        self.assertEqual(proof.waveform_preview(self.src, both), {})
+        self.assertEqual(proof.waveform_preview(self.src, None), {})
+        self.assertEqual(proof.waveform_preview(self.src, Image.new("RGB", (300, 120))), {})
+        self.assertEqual(proof.waveform_preview(self.src, Image.new("RGB", (4097, 120))), {})
+        for wrong in ([(0,)] * len(rows), [(v, v) for (v,) in rows], rows[::2] + rows[1::2]):
+            write_wave(self.dst, wrong)
+            self.assertEqual(proof.waveform_preview(self.dst, frame), {})
+        write_wave(self.dst, rows, width=3)
+        self.assertEqual(proof.waveform_preview(self.dst, frame), {})
 
     def test_reverse_is_frame_order_across_blocks(self):
         rows = [(i - 100, -i, i + 12) for i in range(16387)]
