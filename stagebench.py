@@ -404,17 +404,58 @@ def grade(src, work, task):
     return checks
 
 
-def trial(root, out, task, seed, mode, exclude=(), memory=None, additional=None):
+def custom_sources(paths):
+    sources = {}
+    for p in paths:
+        if (not p.is_file() or p.is_symlink() or p.stat().st_nlink != 1
+                or p.stat().st_size > 52 << 20 or p.name.startswith("-")):
+            raise ValueError("Expected ordinary single-link local input files")
+        if not ensemble.lines_for_edit(p) and not ensemble.proof.geometry(p.parent, [p.name]):
+            raise ValueError("Expected small UTF-8 data or a single lossless image")
+        sources[p.name] = p
+    if len({n.casefold() for n in sources}) != 2:
+        raise ValueError("Supply two distinct input names")
+    return sources
+
+
+def check_copies(out, trace, names, original):
+    checks = {}
+    audit = trace.get("audit", {})
+    for n in names:
+        before, after = out / "inputs" / n, out / "delivery" / n
+        ok = False
+        if (after.is_file() and not after.is_symlink() and after.stat().st_nlink == 1
+                and after.resolve().parent == out / "delivery" and digest(before) == original[n]
+                and digest(after) != original[n] and any(e.get("written") for e in trace["steps"][n])):
+            if n in audit.get("keep", {}):
+                rows = ensemble.lines_for_edit(before)
+                expected = ensemble.selection(rows, audit["keep"][n], bool(audit["filters"][n].get("sort")))
+                ok = after.stat().st_size <= 16384 and after.read_text("utf-8-sig").splitlines() == expected
+            elif n in audit.get("images", {}):
+                ok = ensemble.proof.image_matches(before, after, audit["images"][n])
+        checks[n] = dict(ok=ok)
+    return checks
+
+
+def trial(root, out, task, seed, mode, exclude=(), memory=None, additional=None, goal=None, inputs=None):
     out.mkdir()
-    make(root, out / "inputs", task, seed)
+    if goal:
+        task = None
+        names = list(inputs)
+        (out / "inputs").mkdir()
+        for n, p in inputs.items():
+            shutil.copyfile(p, out / "inputs" / n)
+    else:
+        goal, names = GOALS[task], FILES[task]
+        make(root, out / "inputs", task, seed)
     shutil.copytree(out / "inputs", out / "delivery")
     x = dict(
         cache=str(root / "packages"),
         additional=additional or {},
         work=str(out / "delivery"),
         exclude=list(exclude),
-        goal=GOALS[task],
-        names=FILES[task],
+        goal=goal,
+        names=names,
         mode=mode,
         task=task,
         seed=seed,
@@ -430,6 +471,7 @@ def trial(root, out, task, seed, mode, exclude=(), memory=None, additional=None)
         engine=digest(Path(ensemble.__file__)),
         additional=additional or {},
     )
+    x["original"] = tag["inputs"]
     (out / "trial.json").write_text(json.dumps(tag, ensure_ascii=False, indent=1), "utf8")
     start = time.perf_counter()
     try:
@@ -452,11 +494,15 @@ def worker(tmp, x):
 
     scope = tmp / ("run-" + secrets.token_hex(5))
     scope.mkdir()
+    originals = x.get("original") or {n: digest(out / "inputs" / n) for n in x["names"]}
     with planner.private_server() as (p, port):
         t = ensemble.run(scope, {k: v for k, v in x.items() if k not in ("task", "seed")}, port)
     t["total_ms"] = seek.ms(start)
     try:
-        t["checks"] = grade(out / "inputs", out / "delivery", x["task"])
+        if x["task"] is None:
+            t["checks"] = check_copies(out, t, x["names"], originals)
+        else:
+            t["checks"] = grade(out / "inputs", out / "delivery", x["task"])
     except Exception as exc:
         t["check_error"] = type(exc).__name__
         t["checks"] = {}
@@ -494,13 +540,25 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--prepare-portable", action="store_true")
     actions.add_argument("--run-portable", action="store_true")
-    parser.add_argument("--task", type=int, choices=range(len(FILES)), default=0)
+    objectives = parser.add_mutually_exclusive_group()
+    objectives.add_argument("--task", type=int, choices=range(len(FILES)), default=0)
+    objectives.add_argument("--goal", help="Final goal for two disposable copies")
+    parser.add_argument("--inputs", nargs=2, type=Path, metavar=("FILE1", "FILE2"))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--mode", choices=["serial", "parallel"], default="parallel")
     parser.add_argument("--exclude-trial", type=Path, action="append", default=[])
     parser.add_argument("--learn-from", type=Path)
     parser.add_argument("--catalog", type=Path, help="Additional reviewed portable release metadata (JSON)")
     a = parser.parse_args()
+    if (a.goal is None) != (a.inputs is None) or (a.goal is not None and not a.goal.strip()):
+        parser.error("Supply --goal and two --inputs together")
+    try:
+        inputs = custom_sources(a.inputs) if a.goal else None
+    except (ValueError, OSError) as err:
+        parser.error(str(err))
+    goal, names = (a.goal, list(inputs)) if inputs else (GOALS[a.task], FILES[a.task])
+    if a.run_portable and a.output.exists():
+        parser.error("Choose a new output directory")
     root = a.root.resolve()
     (root / "packages").mkdir(parents=True, exist_ok=True)
     additional = json.loads(a.catalog.read_text("utf8")) if a.catalog else {}
@@ -513,10 +571,10 @@ def main():
     if not a.run_portable:
         available = {k: v for k, v in pool.items() if k not in excluded}
         if a.prepare_portable:
-            job = dict(goal=GOALS[a.task], names=FILES[a.task])
+            job = dict(goal=goal, names=names)
             result = ensemble.prepare(root / "packages", available, [job])
         else:
-            plan = ensemble.elect(available, GOALS[a.task], FILES[a.task])
+            plan = ensemble.elect(available, goal, names)
             result = {k: pool[k] for choices in plan["choices"].values() for k in choices}
         print(json.dumps(result, indent=2))
         return
@@ -525,12 +583,12 @@ def main():
         < 2
     ):
         parser.error("Prepare verified archives first")
-    if a.task < 2:
+    if not inputs and a.task < 2:
         sources(root)
     memo = ensemble.learn(read(a.learn_from)) if a.learn_from else {}
     print(
         json.dumps(
-            trial(root, a.output.resolve(), a.task, a.seed, a.mode, excluded, memo, additional),
+            trial(root, a.output.resolve(), a.task, a.seed, a.mode, excluded, memo, additional, a.goal, inputs),
             ensure_ascii=False,
             indent=2,
         )

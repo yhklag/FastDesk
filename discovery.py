@@ -279,6 +279,10 @@ def select_member(paths, info):
     if not hits and info.get("version"):
         pattern = re.escape(Path(exe).stem)+"[-_]"+re.escape(info["version"])+r"(?:[-_](?:x?64|amd64))?\.exe"
         hits=[p for p in names if re.fullmatch(pattern,p.name,re.I)]
+    if not hits and os.environ.get("PROCESSOR_ARCHITECTURE","").upper()=="AMD64":
+        stem = re.sub(r"[-_]?(?:x64|amd64|64)$", "", Path(exe).stem)
+        pattern = re.escape(stem) + r"(?:[-_]?(?:x64|amd64|64))?\.exe"
+        hits = [p for p in names if stem and re.fullmatch(pattern, p.name, re.I)]
     if len(hits)>1:
         shortcut = info.get("shortcut",info["exe"] if info.get("root_shortcut") else "")
         exact = [p for p in hits if shortcut and p==Path(shortcut)]

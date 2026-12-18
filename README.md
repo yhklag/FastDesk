@@ -145,6 +145,23 @@ The [integration test](delivery_acceptance.py) uses actual IDLE (Tk), JupyterLab
 
 ## 多轨工程、音频与跨领域实测
 
+### 给出自己的双文件目标
+
+在隔离的 Windows 测试环境里准备两份无敏感信息的小样本。需要 Python 3.13、项目依赖、Ollama 和本机 qwen3-vl:8b 模型，7z 格式还需安装 7-Zip。先阅读 [安全说明](SECURITY.md)。规划和独立规则提取会把目标和小文件全文交给 DeepSeek，可能产生费用。使用环境变量提供密钥。请勿把密钥放入项目、命令行参数或日志。
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'DeepSeek API key' -AsSecureString)).Password
+$goal = '交付在册成员表 people.csv 和活动安排 slots.txt。只保留状态 ACTIVE 的成员和属于这些成员的场次，保留两份表头和字段原顺序。'
+python -B stagebench.py lab-cache run-1 --goal $goal --inputs people.csv slots.txt
+python -B stagebench.py lab-cache run-1 --goal $goal --inputs people.csv slots.txt --prepare-portable
+python -B stagebench.py lab-cache run-1 --goal $goal --inputs people.csv slots.txt --run-portable
+Remove-Item Env:DEEPSEEK_API_KEY
+```
+
+第一条 Python 命令只请求软件提名。第二条可下载并校验多轮候选。第三条会启动缓存里的第三方软件，请在执行前检查整个缓存。每次运行选一个不存在的输出目录。在新目录中查看 `delivery`、`summary.json` 和 `trace.json`。比较速度时可以给第三条加 `--mode serial`。在核对成功后，可以在下一次运行加 `--learn-from run-1`，仍需重新提供目标与输入。
+
+此入口支持两个不同文件名、每个都需要改动的副本。可验证范围包括保留或重排 UTF-8 整行、字段相同并用空行分开的键值条目，以及单帧 BMP、PNG 或 TIFF 的有限无损变换。文本限制为 2 至 80 行、至多 8192 字节，图片最多 1200 万像素。引擎尝试探测原生控件的选区并回读，标题不足时可比对图像特征与颜色。程序不支持特定操作时可能撤销或更换编辑器。自定义任务的 `passed` 表示满足模型提取的规则。若要报告准确率，请另备独立于模型的评分器，核对两份文件及原件。
+
 `stagebench.py --prepare-portable` 现在最多提名三轮。遇到不合格的包或可用候选不足，会从其余目录补选，并输出每轮提名和校验记录。ZIP 文件在实际选型前还会读取入口的 Windows PE 子系统标记。启动后若绑定失败、选项用尽或写入校验失败，可以回到剩余候选重新选型。7z 入口在解压后检查。这些检查不能判断应用是否可信或是否真正支持所需编辑。
 
 [proof.py](proof.py) 使用独立的模型请求，从目标和原始数据提取可计算的验收条件。它不接收动作计划和标准答案。本地处理字段比较、十进制四则运算、时刻、跨文件匹配、集合包含及单列排序。支持的单帧无损图片可以按原图核对旋转、镜像和灰度像素。执行器在编辑前记录规则与初始计划的分歧，在落盘后检查实际行或像素。模型仍可能漏读或误译条件，无法表达的目标可能没有规则覆盖。发布基准成绩时应另外检查输出，并保留失败样本。

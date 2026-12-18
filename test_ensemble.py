@@ -606,3 +606,69 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(plan["choices"], {"x.bmp": ["canvas"], "y.txt": ["writer"]})
         self.assertFalse(ensemble.appropriate("x.BMP", pool["writer"]))
         self.assertTrue(ensemble.appropriate("x.md", pool["writer"]))
+
+    def test_paragraph_join_is_lossless(self):
+        text = ['key ""', 'value "Language: X"', '', 'key "a"', 'value "A"', '',
+                'key "b"', 'value "B"', '', 'key "c"', 'value "C"']
+        answer = {"filters": {
+            "list": {"header": 1, "and": [[2, "==", "yes"]]},
+            "body": {"header": 0, "and": [[1, "in", "list", 1]]},
+        }}
+        with patch.object(ensemble.discovery, "decide", return_value=answer):
+            result = ensemble.proof.derive("", {"list": ["id,show", "a,yes", "b,no", "c,yes"], "body": text}, {})
+        self.assertEqual(result["keep"]["body"], [1, 2, 3, 4, 5, 9, 10, 11])
+        self.assertEqual(result["headers_adjusted"]["body"]["detected"], 1)
+        self.assertFalse(ensemble.proof.records(text[:-1])[1])
+
+    def test_header_cannot_bypass_constraints(self):
+        rows = [["J1", "R5", "X"], ["J2", "P4", "Y"], ["J4", "D3", "X"], ["J9", "Z8", "Y"]]
+        proof = ensemble.proof
+        ids, adjusted = proof.check_records({"data": rows}, {"data": {"header": 1, "and": [[3, "==", "Y"]]}},
+                                            {"data": []})
+        self.assertEqual((ids["data"], adjusted["data"]["detected"]), ([2, 4], 0))
+        self.assertIsNone(proof.header_hint([["id", "unit", "status"]] + rows))
+
+    def test_unanswered_nomination_finds_plain_editor(self):
+        pool = {"a": {"desc": "Code editor"}, "b": {"desc": "Terminal text editor"}}
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {}}):
+            self.assertEqual(ensemble.elect(pool, "", ["a.md"])["choices"]["a.md"], ["a"])
+
+    def test_resolve_single_architecture_variant(self):
+        with patch.dict(ensemble.os.environ, {"PROCESSOR_ARCHITECTURE": "AMD64"}):
+            select = ensemble.discovery.select_member
+            self.assertEqual(select(["App.exe"], {"exe": "App64.exe"}), Path("App.exe"))
+            with self.assertRaises(ValueError):
+                select(["a/App.exe", "b/App.exe"], {"exe": "App64.exe"})
+
+    def test_image_binding_needs_pixel_agreement(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "sample.png"
+            photo = Image.effect_noise((360, 250), 65).convert("RGB")
+            photo.save(p)
+            frame = Image.new("RGB", (640, 480))
+            frame.paste(photo, (130, 104))
+            self.assertTrue(ensemble.picture_bound(p, frame))
+            frame.paste("white", (130, 104, 380, 354))
+            self.assertFalse(ensemble.picture_bound(p, frame))
+
+    def test_custom_copies_reject_changed_sources_and_missing_proof(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            (out / "inputs").mkdir()
+            (out / "delivery").mkdir()
+            a = out / "inputs" / "a.csv"
+            b = out / "inputs" / "b.txt"
+            for src in [a, b]:
+                src.write_text("key\n01\n02", "utf8")
+            with self.assertRaises(ValueError):
+                stagebench.custom_sources([a, a])
+            self.assertEqual(list(stagebench.custom_sources([a, b])), [a.name, b.name])
+            n = a.name
+            (out / "delivery" / n).write_text("key\n02", "utf8")
+            trace = dict(steps={n: [dict(written=True)]})
+            original = {n: stagebench.digest(a)}
+            self.assertFalse(stagebench.check_copies(out, trace, [n], original)[n]["ok"])
+            trace["audit"] = dict(keep={n: [1, 3]}, filters={n: {}})
+            self.assertTrue(stagebench.check_copies(out, trace, [n], original)[n]["ok"])
+            a.write_text("key\n03\n02", "utf8")
+            self.assertFalse(stagebench.check_copies(out, trace, [n], original)[n]["ok"])

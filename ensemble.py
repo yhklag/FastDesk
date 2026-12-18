@@ -80,13 +80,25 @@ def elect(pool, goal, names, learned=None):
     prior = (learned or {}).get("plan", {})
     same = prior.get("key") == key
     result = prior if same else discovery.decide(PICK, data, [])
-    if not same and any(not any(k in pool for k in result["choices"].get(n, [])) for n in names):
-        result = discovery.decide(PICK, dict(data, inputs=names, required_keys=names), [])
-    choices = {
-        n: list(dict.fromkeys(
-            k for k in result["choices"].get(n, []) if k in pool and appropriate(n, pool[k])
-        ))[:4] for n in names
-    }
+    choices = {}
+    proposals = result.get("choices")
+    for n in names:
+        suggested = proposals.get(n) if isinstance(proposals, dict) else []
+        if not isinstance(suggested, list):
+            suggested = []
+        candidates = [k for k in suggested if isinstance(k, str) and k in pool and appropriate(n, pool[k])]
+        # Missing nominations are not evidence of incompatibility. Cross-check the manifest.
+        if Path(n).suffix.lower() in TEXT_EXTENSIONS:
+            local = [
+                k for k, d in pool.items()
+                if re.search(r"(?i)(?:text|code|programming|source)[ -]+editor|notepad|syntax highlighting|scintilla|text-editing|plain-text", d["desc"])
+                and not re.search(r"(?i)read.only|console|command.line|terminal", d["desc"])
+            ]
+            candidates.extend(sorted(local, key=lambda k: pool[k].get("bytes", 0)))
+        elif not candidates and not same:
+            retry = discovery.decide(PICK, dict(data, inputs=[n], required_keys=[n]), [])
+            candidates.extend(k for k in retry.get("choices", {}).get(n, []) if k in pool and appropriate(n, pool[k]))
+        choices[n] = list(dict.fromkeys(candidates))[:6 if "archive_mb" in data else 9]
     return dict(choices=choices, key=key, reused=same, count=len(brief))
 
 
@@ -286,6 +298,10 @@ def choose(cache, goal, names, exclude, memory, additional=None):
         return {}, dict(choices={}, rejected=rejected, reused=False), {}
     for d in pool.values():
         d["bytes"] = package(cache, d).stat().st_size
+    unique = {}
+    for k, detail in pool.items():
+        unique.setdefault(detail["digest"], k)
+    pool = {k: pool[k] for k in unique.values()}
     plan = elect(pool, goal, names, memory)
     plan["rejected"] = rejected
     selected = {}
@@ -1540,7 +1556,9 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                     and not data.get("grid")
                     and not data.get("entries")
                     and not data.get("imported")
-                    and n.casefold() in gui.GetWindowText(h).casefold()
+                    and (n.casefold() in gui.GetWindowText(h).casefold()
+                         or (n in log.get("audit", {}).get("images", {})
+                             and picture_bound(out / "inputs" / n, im)))
                     and work.name == "delivery"
                     and (work / n).resolve().parent == work.resolve()
                     and not (work / n).is_symlink()
@@ -1718,7 +1736,40 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
 lock = threading.Lock()
 
 
-def load_window(p, n, bridge):
+def picture_bound(path, frame):
+    """Require scattered matches and pixel agreement on the entire visible original."""
+    import cv2
+    import numpy as np
+
+    with Image.open(path) as original:
+        a = np.asarray(original.convert("RGB"))
+    b = np.asarray(frame.convert("RGB"))
+    orb = cv2.ORB_create(nfeatures=1800)
+    ka, da = orb.detectAndCompute(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), None)
+    kb, db = orb.detectAndCompute(cv2.cvtColor(b, cv2.COLOR_RGB2GRAY), None)
+    if da is None or db is None or len(db) < 2:
+        return False
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
+    hits = [u for u, v in pairs if u.distance < 0.7 * v.distance]
+    if len(hits) < 22:
+        return False
+    src = np.float32([ka[m.queryIdx].pt for m in hits])
+    dst = np.float32([kb[m.trainIdx].pt for m in hits])
+    matrix, mask = cv2.estimateAffinePartial2D(src, dst, ransacReprojThreshold=2)
+    if matrix is None or mask.sum() < max(18, 0.72 * len(hits)):
+        return False
+    scale, angle, x = matrix[0]
+    y = matrix[1, 2]
+    height, width = a.shape[:2]
+    if abs(angle) > 0.003 or min(width, height) * scale < 150:
+        return False
+    if min(x, y) < -1 or x + scale * width > b.shape[1] + 1 or y + scale * height > b.shape[0] + 1:
+        return False
+    aligned = cv2.warpAffine(b, matrix, (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    return float(np.mean(cv2.absdiff(a, aligned))) < 13
+
+
+def load_window(p, n, bridge, original=None):
     limit = time.monotonic() + 6
     while time.monotonic() < limit:
         try:
@@ -1745,6 +1796,8 @@ def load_window(p, n, bridge):
                 if h in roam.handles(p):
                     return h
             elif min(gui.GetClientRect(h)[2:]) > 460:
+                if original and picture_bound(original, roam.render(p, h)) and h in roam.handles(p):
+                    return h
                 try:
                     with lock:
                         names = [
@@ -1760,27 +1813,30 @@ def load_window(p, n, bridge):
     raise ValueError("Could not prove input binding")
 
 
+TEXT_EXTENSIONS = {
+    ".md",
+    ".txt",
+    ".log",
+    ".csv",
+    ".tsv",
+    ".ini",
+    ".srt",
+    ".vtt",
+    ".rst",
+    ".properties",
+    ".tex",
+    ".ass",
+    ".lst",
+    ".cue",
+    ".m3u",
+    ".po",
+    ".sub",
+}
+
+
 def lines_for_edit(path):
     """Bounded text input for source-preserving edits. Never interpret program text."""
-    if path.suffix.lower() not in {
-        ".md",
-        ".txt",
-        ".log",
-        ".csv",
-        ".tsv",
-        ".ini",
-        ".srt",
-        ".vtt",
-        ".rst",
-        ".properties",
-        ".tex",
-        ".ass",
-        ".lst",
-        ".cue",
-        ".m3u",
-        ".po",
-        ".sub",
-    }:
+    if path.suffix.lower() not in TEXT_EXTENSIONS:
         return None
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 8192:
         return None
@@ -1828,6 +1884,22 @@ def matching_editor(root, rows):
         return None
 
 
+def probe_editor(app, rows):
+    """Request a reversible selection and read it back before choosing an input method."""
+    _, p, root = app
+    handle = matching_editor(root, rows)
+    if not handle or target(p, root) != root or roam.pid(handle) != p.pid:
+        return dict(control=False)
+    send = relay.native.send
+    initial = send(handle, 0xB0)  # EM_GETSEL, returned as packed offsets for small documents
+    try:
+        send(handle, 0xB1, 0, 1)
+        selected = send(handle, 0xB0) == 65536
+    finally:
+        send(handle, 0xB1, initial & 65535, (initial >> 16) & 65535)
+    return dict(control=True, selection=selected, kind=gui.GetClassName(handle))
+
+
 def replace_selection(app, hwnd, rows, kept):
     _, p, h = app
     if target(p, h) != h or matching_editor(h, rows) != hwnd:
@@ -1851,7 +1923,7 @@ def guarded_input(app, keys, event):
         event["actions"].append(key)
 
 
-def text_commit(app, state, rows, ids, path, steps, ordered=False):
+def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
     n, p, h = app
     expected = selection(rows, ids, ordered)
     if expected:
@@ -1893,12 +1965,41 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False):
         return False
 
     field = matching_editor(h, rows)
-    for method in (["control"] if field else []) + (["range"] if use_ranges else []) + ["replace"]:
+    methods = (["control"] if field and state[3].get("probe", {}).get("selection", True) else [])
+    methods += ["range"] if use_ranges else []
+    if not use_ranges or field:
+        methods.append("literal")
+    for method in methods + ["replace"]:
         event = dict(before=state[3]["key"], actions=[], method=method, ranges=ranges)
         steps.append(event)
         if method == "control":
             event["actions"].append("replace verified selection")
-            if not replace_selection(app, field, rows, expected):
+            try:
+                applied = replace_selection(app, field, rows, expected)
+            except ValueError as err:
+                if str(err) != "Control readback mismatch" or not valid():
+                    raise
+                event["control_mismatch"] = True
+                guarded_input(app, ["ctrl+z"], event)
+                event["buffer_restored"] = matching_editor(h, rows) == field
+                if not event["buffer_restored"] or not valid() or target(p, h) != h:
+                    raise
+                # Detect byte-oriented editors by their readback, never by application name.
+                # Use an ASCII-only selection with double-NUL padding. A mismatched buffer
+                # cannot be saved. Non-ASCII text must use another verified input method.
+                separator = "\r\n" if b"\r\n" in path.read_bytes() else "\n"
+                body = separator.join(expected)
+                if not body.isascii():
+                    raise
+                event["actions"].append("retry byte selection")
+                relay.native.send(field, 0xB1, 0, 0x7FFFFFFF)
+                buf = ctypes.create_string_buffer(body.encode("ascii"), len(body) + 4)
+                relay.native.send(field, 0xC2, 1, ctypes.addressof(buf))
+                if matching_editor(h, expected) != field:
+                    raise ValueError("Buffer write unsupported")
+                event["buffer_verified"] = True
+                applied = True
+            if not applied:
                 event["unchanged"] = True
                 continue
         elif method == "range":
@@ -1922,7 +2023,7 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False):
                 if j % 96 == 0 and (target(p, h) != h or roam.pid(hwnd) != p.pid):
                     raise ValueError("Focus moved")
                 unit = int.from_bytes(body[j : j + 2], "little")
-                if unit in (9, 13):
+                if method != "literal" and unit in (9, 13):
                     guarded_input(app, ["tab" if unit == 9 else "enter"], event)
                 else:
                     gui.PostMessage(hwnd, 258, unit, 1)
@@ -1930,8 +2031,25 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False):
             event["actions"].append("type retained source")
         if not valid():
             raise ValueError("Unbound save")
+        if field and method == "literal" and matching_editor(h, expected) != field:
+            event["buffer_mismatch"] = True
+            guarded_input(app, ["ctrl+z"], event)
+            event["buffer_restored"] = matching_editor(h, rows) == field
+            if not event["buffer_restored"]:
+                break
+            continue
         guarded_input(app, ["ctrl+s"], event)
-        if matches(expected):
+        saved = matches(expected)
+        if (not saved and field and bridge and valid() and target(p, h) == h
+                and matching_editor(h, expected) == field and lines_for_edit(path) == rows):
+            controls = bridge.call(h)
+            saves = [r for r in controls["rows"] if r["kind"] == "Button" and r["enabled"] and r["invoke"]
+                     and r["name"].strip().casefold() in ("save", "保存")]
+            if len(saves) == 1 and valid() and target(p, h) == h:
+                bridge.call(h, f" {saves[0]['id']} {controls['signature']} press")
+                event["actions"].append("invoke save")
+                saved = matches(expected)
+        if saved:
             event.update(written=True, verified=True)
             return
         event["mismatch"] = True
@@ -1986,7 +2104,7 @@ def reconcile_objectives(work, audit, supplied):
         work[n]["ordered"] = ordered
         if not selection(supplied[n], ids, ordered):
             raise ValueError("No verifiable selection")
-        if work[n].get("keep") != ids:
+        if selection(supplied[n], work[n].get("keep"), ordered) != selection(supplied[n], ids, ordered):
             corrections[n] = dict(proposed=work[n].get("keep"), computed=ids)
             work[n].update(keep=ids, effect="按独立验算保留原始行 " + str(ids))
     for n, ops in audit["images"].items():
@@ -2037,6 +2155,9 @@ def run(tmp, x, port):
         states[n] = s
         if s:
             d = s[3]
+            if "probe" not in d:
+                d["probe"] = next((e["probe"] for e in reversed(log["attempts"])
+                                   if e["name"] == n and e.get("bound") and "probe" in e), {})
             log["views"][d["key"]] = d
         record()
 
@@ -2047,10 +2168,10 @@ def run(tmp, x, port):
         if texts or sizes:
             rules = ex.submit(timed, "audit", "both", proof.derive, goal, supplied, sizes)
         plan_text = None
-        if parallel and set(texts) == set(names):
+        if set(texts) == set(names):
             numbered = {n: dict(source_rows={str(i): v for i, v in enumerate(texts[n], 1)}) for n in names}
             plan_text = ex.submit(timed, "reason", "both", draft, goal, numbered, memory)
-        loading = ex.submit(
+        loading = None if set(texts) == set(names) else ex.submit(
             planner.request,
             port,
             "generate",
@@ -2071,11 +2192,11 @@ def run(tmp, x, port):
             bridge_tool = panels.Bridge(building.result())
             try:
                 try:
-                    h = load_window(p, n, bridge_tool)
+                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in sizes else None)
                 except gui.error as e:
                     if e.winerror != 1400:
                         raise
-                    h = load_window(p, n, bridge_tool)
+                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in sizes else None)
                 return n, p, h
             except Exception:
                 if p.poll() is None:
@@ -2097,6 +2218,13 @@ def run(tmp, x, port):
                     selected[n] = candidate
                     log["versions"][candidate] = pool[candidate]["version"]
                     item["bound"] = True
+                    if n in texts:
+                        try:
+                            item["probe"] = probe_editor(app, texts[n])
+                        except (OSError, gui.error, RuntimeError, ValueError):
+                            item["probe"] = dict(control=False)
+                    else:
+                        item["probe"] = dict(owned_window=True)
                     return app
                 except Exception as e:
                     last = item["error"] = str(e)[:96]
@@ -2190,10 +2318,11 @@ def run(tmp, x, port):
                     record()
                     continue
             save(n, s)
-            loading.result()
             if n in texts and not s[3].get("grid") and s[0] == a[2]:
                 vis[n] = ex.submit(dict)
             else:
+                if loading:
+                    loading.result()
                 texts.pop(n, None)
                 vis[n] = ex.submit(timed, "vision", n, observe, port, s[1], goal, n)
             if not parallel:
@@ -2233,12 +2362,14 @@ def run(tmp, x, port):
             seen[n]["bands"] = [v for v in data["items"].values() if v.startswith("region ")]
         if plan_text and set(texts) == set(names) and not plan_text.exception():
             log["objectives"] = plan_text.result()
-            log["overlapped_reason"] = True
+            log["overlapped_reason"] = parallel
         else:
             log["objectives"] = timed("reason", "both", draft, goal, seen, memory)
         if rules:
             try:
                 audit = log["audit"] = rules.result()
+                if set(supplied) | set(sizes) == set(names) and set(audit["keep"]) | set(audit["images"]) != set(names):
+                    raise ValueError("Missing independent check")
                 log["corrections"] = reconcile_objectives(log["objectives"], audit, supplied)
             except (ValueError, RuntimeError) as err:
                 log["errors"]["verification"] = str(err)[:100]
@@ -2302,6 +2433,7 @@ def run(tmp, x, port):
                             work / n,
                             log["steps"][n],
                             log["objectives"][n].get("ordered", False),
+                            bridge,
                         )
                         save(n, None)
                         continue
