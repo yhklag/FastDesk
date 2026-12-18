@@ -1,0 +1,107 @@
+"""Opt-in local history. Store aggregate outcomes and reviewed abstractions only."""
+
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+
+_FORMAT = "fastdesk-skills-v1"
+_COUNTS = ("bound", "unbound", "written", "failed", "uncertain")
+
+
+def _safe_rule(rule):
+    # Refuse filenames, paths, numbers, coordinates and literal quoted content.
+    return (isinstance(rule, str) and 1 <= len(rule.strip()) <= 145
+            and not re.search(r'[\d\\/@=:"\x00-\x1f“”]|\.\w', rule))
+
+
+def _valid(skills, caps):
+    if not isinstance(skills, list) or len(skills) > 24 or not isinstance(caps, dict):
+        return False
+    for app, versions in caps.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,120}", app) or not isinstance(versions, dict):
+            return False
+        for extensions in versions.values():
+            if not isinstance(extensions, dict):
+                return False
+            for suffix, counts in extensions.items():
+                if not re.fullmatch(r"\.\w{1,16}", suffix) or not isinstance(counts, dict):
+                    return False
+                if set(counts) != set(_COUNTS) or any(type(n) is not int or n < 0 for n in counts.values()):
+                    return False
+    return all(isinstance(s, dict) and set(s) == {"origin", "rule"} and isinstance(s["origin"], str)
+               and s["origin"] in caps and _safe_rule(s["rule"]) for s in skills)
+
+
+def load(path):
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError("Expected a private memory file")
+    if not path.exists():
+        return dict(skills=[], capabilities={})
+    data = json.loads(path.read_text("utf8"))
+    if not isinstance(data, dict) or data.get("format") != _FORMAT:
+        raise ValueError("Unknown FastDesk memory format")
+    if not _valid(data.get("skills"), data.get("capabilities")):
+        raise ValueError("Invalid FastDesk memory")
+    return dict(skills=data["skills"], capabilities=data["capabilities"])
+
+
+def _record(memory, trace, lesson):
+    successful = set()
+    failures = {(r["name"], r["editor"]) for r in trace.get("runs", []) if r.get("editor") and r.get("error")}
+    for attempt in trace.get("attempts", []):
+        name, app = attempt["name"], attempt["id"]
+        version = str(attempt.get("version") or trace.get("versions", {}).get(app, ""))
+        ext = Path(name).suffix.lower()
+        caps = memory["capabilities"].setdefault(app, {}).setdefault(version, {})
+        counts = caps.setdefault(ext, dict.fromkeys(_COUNTS, 0))
+        if not attempt.get("bound"):
+            counts["unbound" if attempt.get("error") else "uncertain"] += 1
+            continue
+        counts["bound"] += 1
+        final = trace.get("software", {}).get(name) == app
+        events = trace.get("steps", {}).get(name, [])
+        # A previous editor may have saved a wrong file before the switch.
+        start = max((i for i, e in enumerate(events) if e.get("editor")), default=0)
+        written = final and any(e.get("written") and not e.get("reset_copy") for e in events[start:])
+        check = trace.get("checks", {}).get(name, {}).get("ok")
+        if (name, app) in failures or (written and check is False):
+            counts["failed"] += 1
+        elif written and check is True and name not in trace.get("errors", {}):
+            counts["written"] += 1
+            successful.add(app)
+        else:
+            # Another input could have prevented this editor from even attempting a save.
+            counts["uncertain"] += 1
+
+    if trace.get("passed") is not True or trace.get("errors"):
+        return
+    for item in lesson.get("skills", []):
+        origin, rule = item.get("origin"), item.get("rule")
+        if origin not in successful or not _safe_rule(rule):
+            continue
+        skill = dict(origin=origin, rule=rule.strip())
+        if skill not in memory["skills"]:
+            memory["skills"].append(skill)
+    memory["skills"] = memory["skills"][-24:]
+
+
+def update(path, trace, lesson):
+    """Merge one completed trial outside the worker and atomically publish its history."""
+    path = Path(path)
+    memory = load(path)
+    _record(memory, trace, lesson)
+    if not _valid(memory["skills"], memory["capabilities"]):
+        raise ValueError("Invalid FastDesk record")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_text(json.dumps(dict(format=_FORMAT, **memory), ensure_ascii=False, indent=2), "utf8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return memory

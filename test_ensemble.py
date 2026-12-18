@@ -674,3 +674,53 @@ class EvidenceTests(unittest.TestCase):
             self.assertTrue(stagebench.check_copies(alias, trace, [n], original)[n]["ok"])
             a.write_text("key\n03\n02", "utf8")
             self.assertFalse(stagebench.check_copies(out, trace, [n], original)[n]["ok"])
+
+    def test_media_fallback_and_controls_evidence(self):
+        pool = {
+            "a": {"desc": "Photo editor"},
+            "b": {"desc": "Cross-platform sound editor"},
+            "c": {"desc": "Animated taskbar and photo wallpaper"},
+        }
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {}}):
+            self.assertEqual(ensemble.elect(pool, "", ["p.png", "s.wav"])["choices"],
+                             {"p.png": ["a"], "s.wav": ["b"]})
+        sample = "Rotate Left".encode("utf-16-le") + b" Save As "
+        self.assertEqual(ensemble.signal_probe(sample), ["geometry", "save"])
+
+    def test_version_scoped_memory_ranks_and_keeps_failed_editors(self):
+        pool = {name: {"desc": "Text editor", "version": "2"} for name in ("a", "b")}
+        memory = {"capabilities": {"b": {"2": {".csv": dict(written=2, unbound=0, failed=0)}}}}
+        order = ensemble.rank_candidates(pool, "next.tsv", ["a"], memory)
+        self.assertEqual(order, ["b", "a"])
+        pool["b"]["version"] = "3"
+        self.assertEqual(ensemble.rank_candidates(pool, "next.tsv", ["a"], memory), ["a", "b"])
+        self.assertEqual(ensemble.rank_candidates(pool, "next.bmp", ["a"], memory), [])
+
+    def test_canvas_feedback_before_and_after_rotation(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "sample.bmp"
+            source = Image.effect_noise((380, 280), 75).convert("RGB")
+            source.save(p)
+            picture = source.transpose(Image.Transpose.ROTATE_90)
+            items = {"3": ("Rotate left", 0, 0, "command", 10)}
+            self.assertEqual(ensemble.canvas_probe(p, source, items, ["ccw"])["visible"], "source")
+            observed = ensemble.canvas_probe(p, picture, items, ["ccw"])
+            self.assertEqual(observed["visible"], "target")
+            self.assertEqual(observed["controls"], {"3": "Rotate left"})
+            self.assertNotIn("visible", ensemble.canvas_probe(p, picture, items, ["cw"]))
+
+    def test_single_portable_requires_digest_and_confirmed_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            entry = dict(url="https://example.org/setup.exe", exe="setup.exe", portable=True, version="1",
+                         manifest="https://raw.githubusercontent.com/microsoft/winget-pkgs/master/test.yaml",
+                         desc="Text editor", digest="0"*64)
+            with patch.object(ensemble, "catalog", return_value={}):
+                with self.assertRaises(ValueError):
+                    ensemble.candidates(path, [], {"unsafe": entry})
+                entry.update(url="https://example.org/test.exe", exe="test.exe")
+                info = ensemble.candidates(path, [], {"single": entry})["single"]
+            self.assertTrue(info["single"])
+            ensemble.package(path, info).write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "Changed portable"):
+                ensemble.unpack(path, info, path / "worker")

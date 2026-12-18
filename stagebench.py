@@ -16,6 +16,7 @@ import discovery
 import ensemble
 import isolate
 import seek
+import skillstore
 
 GOALS = [
     "交付短片粗剪工程与配音母带。cut.mlt 是开放交换格式的多轨工程。去掉最上方视频轨道上的片段，保留该空轨、其他视频素材和全部独立音轨及起点。voice.wav 需要将整段声音按时间倒放，保持声道、采样率与时长。若原工程视频轨比音频轨多，再把配音峰值降低。按原文件格式覆盖交付副本。",
@@ -433,6 +434,8 @@ def check_copies(out, trace, names, original):
                 ok = after.stat().st_size <= 16384 and after.read_text("utf-8-sig").splitlines() == expected
             elif n in audit.get("images", {}):
                 ok = ensemble.proof.image_matches(before, after, audit["images"][n])
+            elif n in audit.get("audio", {}):
+                ok = ensemble.proof.audio_matches(before, after, audit["audio"][n])
         checks[n] = dict(ok=ok)
     return checks
 
@@ -548,6 +551,7 @@ def main():
     parser.add_argument("--mode", choices=["serial", "parallel"], default="parallel")
     parser.add_argument("--exclude-trial", type=Path, action="append", default=[])
     parser.add_argument("--learn-from", type=Path)
+    parser.add_argument("--memory-file", type=Path, help="Load and update private skill history on a portable run")
     parser.add_argument("--catalog", type=Path, help="Additional reviewed portable release metadata (JSON)")
     a = parser.parse_args()
     if (a.goal is None) != (a.inputs is None) or (a.goal is not None and not a.goal.strip()):
@@ -559,6 +563,13 @@ def main():
     goal, names = (a.goal, list(inputs)) if inputs else (GOALS[a.task], FILES[a.task])
     if a.run_portable and a.output.exists():
         parser.error("Choose a new output directory")
+    if a.memory_file:
+        if not a.run_portable or a.memory_file.resolve().is_relative_to(a.output.resolve()):
+            parser.error("--memory-file requires --run-portable and a path outside its output directory")
+        try:
+            memory = skillstore.load(a.memory_file)
+        except (ValueError, OSError) as err:
+            parser.error(str(err))
     root = a.root.resolve()
     (root / "packages").mkdir(parents=True, exist_ok=True)
     additional = json.loads(a.catalog.read_text("utf8")) if a.catalog else {}
@@ -586,13 +597,20 @@ def main():
     if not inputs and a.task < 2:
         sources(root)
     memo = ensemble.learn(read(a.learn_from)) if a.learn_from else {}
-    print(
-        json.dumps(
-            trial(root, a.output.resolve(), a.task, a.seed, a.mode, excluded, memo, additional, a.goal, inputs),
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    if a.memory_file and any(memory.values()):
+        memo["capabilities"] = memory["capabilities"]
+        memo.setdefault("skills", []).extend(memory["skills"])
+    result = trial(root, a.output.resolve(), a.task, a.seed, a.mode, excluded, memo, additional, a.goal, inputs)
+    if a.memory_file and (a.output / "trace.json").is_file():
+        trace = read(a.output)
+        lesson = {}
+        if result.get("passed") and trace.get("passed") and not trace.get("errors"):
+            try:
+                lesson = ensemble.learn(trace)
+            except (RuntimeError, ValueError, KeyError, TypeError):
+                print("Lesson unavailable. Retaining capability counts only.", file=sys.stderr)
+        skillstore.update(a.memory_file, trace, lesson)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__" and not (len(sys.argv) == 4 and sys.argv[1].startswith("FastDesk-")):

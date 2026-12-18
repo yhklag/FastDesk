@@ -160,7 +160,25 @@ Remove-Item Env:DEEPSEEK_API_KEY
 
 第一条 Python 命令只请求软件提名。第二条可下载并校验多轮候选。第三条会启动缓存里的第三方软件，请在执行前检查整个缓存。每次运行选一个不存在的输出目录。在新目录中查看 `delivery`、`summary.json` 和 `trace.json`。比较速度时可以给第三条加 `--mode serial`。在核对成功后，可以在下一次运行加 `--learn-from run-1`，仍需重新提供目标与输入。
 
-此入口支持两个不同文件名、每个都需要改动的副本。可验证范围包括保留或重排 UTF-8 整行、字段相同并用空行分开的键值条目，以及单帧 BMP、PNG 或 TIFF 的有限无损变换。文本限制为 2 至 80 行、至多 8192 字节，图片最多 1200 万像素。引擎尝试探测原生控件的选区并回读，标题不足时可比对图像特征与颜色。程序不支持特定操作时可能撤销或更换编辑器。自定义任务的 `passed` 表示满足模型提取的规则。若要报告准确率，请另备独立于模型的评分器，核对两份文件及原件。
+此入口支持两个不同文件名、每个都需要改动的副本。可验证范围包括保留或重排 UTF-8 整行、字段相同并用空行分开的键值条目，单帧 BMP、PNG 或 TIFF 的有限无损变换，以及下文所述的 PCM WAV 操作。文本限制为 2 至 80 行、至多 8192 字节，图片最多 1200 万像素。引擎尝试探测原生控件的选区并回读，标题不足时可比对图像特征与颜色。程序不支持特定操作时可能撤销或更换编辑器。自定义任务的 `passed` 表示满足模型提取的规则。若要报告准确率，请另备独立于模型的评分器，核对两份文件及原件。
+
+### 跨次学习和媒体检查
+
+在双文件实验命令中加 `--memory-file` 并每次指定新的输出目录，可以在退出 Python 后继续使用同一份本地经验。例子沿用上面的无敏感信息样本和已审核的软件缓存。在同一个 PowerShell 会话中设置密钥，使用完毕后清除。
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'DeepSeek API key' -AsSecureString)).Password
+$memory = Join-Path $env:LOCALAPPDATA 'FastDesk\history\paired.json'
+python -B stagebench.py lab-cache run-2 --goal $goal --inputs people.csv slots.txt --run-portable --memory-file $memory
+python -B stagebench.py lab-cache run-3 --goal $goal --inputs people.csv slots.txt --run-portable --memory-file $memory
+Remove-Item Env:DEEPSEEK_API_KEY
+```
+
+`--memory-file` 默认关闭。文件记录每个程序版本和扩展名下的绑定、失败、成功写回及未知统计。通过验收后再提取抽象经验，最多保留 24 条。相近格式可以借用有折扣的历史得分，程序版本变化后不沿用该版本的能力分。失败降低优先级，备选仍可再次参与。请为每个并发调用提供独立文件，同时写入同一份经验可能丢失更新。
+
+准备阶段在受限的程序样本中查找编辑和保存功能线索。运行阶段观察实际控件、菜单、画布与原图或预期变换的匹配程度，最后从交付文件逐像素验收。没有定位到画布时仍可能需要本地视觉推理。对可表达的条件分支，可从保留行、图片尺寸或音频元数据计算结果。
+
+音频验证覆盖限长的未压缩 PCM WAV，支持按帧倒序、立体声交换和符号反转。最多 52 MiB，1 至 32 声道，8、16、24 或 32 位整数。逐样本检查只说明编辑结果符合条件。具体软件能否打开、操作和原格式提交需另测。所有自定义目标仍需恰好两个不同文件名的输入。
 
 `stagebench.py --prepare-portable` 现在最多提名三轮。遇到不合格的包或可用候选不足，会从其余目录补选，并输出每轮提名和校验记录。ZIP 文件在实际选型前还会读取入口的 Windows PE 子系统标记。启动后若绑定失败、选项用尽或写入校验失败，可以回到剩余候选重新选型。7z 入口在解压后检查。这些检查不能判断应用是否可信或是否真正支持所需编辑。
 

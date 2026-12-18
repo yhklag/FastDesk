@@ -29,7 +29,7 @@ def catalog(cache, exclude=()):
         ):
             continue
         if not re.search(
-            r"(?i)notepad|rich text|image viewer|photo viewer|file archiver|archive manager|raster graphics|editor|sound|video|audio|music|production|composition|track|sequence|recording|captions|arrange|mixing|creative|subtitle|midi|synthesizer|multimedia|animation|archive|spreadsheet|CSV|diagram|vector illustration|mind map|drawing|CAD |graphical tool",
+            r"(?i)notepad|rich text|(?:image|picture|photo|graphic)[ -](?:viewer|processing|resiz|convert)|file archiver|archive manager|raster graphics|editor|sound|video|audio|music|production|composition|track|sequence|recording|captions|arrange|mixing|creative|subtitle|midi|synthesizer|multimedia|animation|archive|spreadsheet|CSV|diagram|vector illustration|mind map|drawing|CAD |graphical tool",
             title,
         ):
             continue
@@ -41,10 +41,15 @@ def catalog(cache, exclude=()):
         exe = Path(m["shortcuts"][0][0]).name
         if not re.fullmatch(r"[\w .+-]+\.exe", exe, re.I):
             continue
-        if not re.search(r"(?i)\.(zip|7z)(\?|$)", url) or ".exe" in url.lower().split("#")[0]:
+        single = (url.split("/")[-1].casefold() == exe.casefold()
+                  and not any(f in m for f in ("pre_install", "post_install", "installer", "uninstaller"))
+                  and (re.search(PICTURE_VIEW, title) or re.search(PICTURE_EDIT, title) or re.search(SOUND_EDIT, title))
+                  and not re.search("(?i)setup|install|updat|extract", exe))
+        if not single and (not re.search(r"(?i)\.(zip|7z)(\?|$)", url) or ".exe" in url.lower().split("#")[0]):
             continue
         pool[k] = dict(
             desc=title,
+            single=bool(single),
             exe=exe,
             shortcut=m["shortcuts"][0][0],
             root_shortcut=not m.get("extract_dir") and m["shortcuts"][0][0] == exe,
@@ -60,15 +65,78 @@ def catalog(cache, exclude=()):
 PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入列出所有可用备选，至多四个。只需保留或去除若干原始行的纯文本（含字幕、表格数据、配置、标记文本），首选支持标准行选择、原样保留格式的通用文本编辑器，不要选择可能自动格式化或预览的专用程序。优先有标准原生控件和菜单的兼容程序。优先可靠的原生界面与直接保存，排除只读和预览器。处理图像和音视频必须确实支持所需图形或声音编辑，不能使用源码编辑器。纯文本和结构化文本若只需保留原行，任何支持普通文本的编辑器都可以，不受扩展名限制。考虑不同技术栈，包含有标准键盘操作的轻量编程编辑器。多个输入都可用同类软件，但需各有不同的备选。绝不选目录之外的程序。"""
 
 
+RASTER = {".png", ".bmp", ".tiff", ".tif", ".jpg", ".jpeg", ".webp", ".gif"}
+PICTURE_EDIT = r"(?i)(?:image|photo|picture|bitmap|raster|pixel|graphics?)[ -]+(?:edit|process|manipulat)|photo retouch|paint program"
+PICTURE_VIEW = r"(?i)(?:image|photo|picture|bitmap|graphic)[ -]+(?:view|resiz|convert)|editor for (?:images|photos)"
+SOUND_EDIT = r"(?i)(?:waveform|audio|sound|wave|sample|wav)[ -]+(?:edit|process|manipulat)|audio-editing|(?:编辑音频|音频编辑)"
+TEXT_EDIT = r"(?i)(?:text|code|programming|source)[ -]+editor|notepad|syntax highlighting|scintilla|text-editing|plain-text"
+
+
 def appropriate(name, meta):
-    """A document title in a text editor does not prove it can edit pixels."""
-    if Path(name).suffix.casefold() not in (".png", ".bmp", ".tif", ".tiff", ".jpg", ".jpeg", ".webp", ".gif"):
-        return True
+    """Gate automated nominations by medium before starting a desktop process."""
+    suffix = Path(name).suffix.casefold()
     description = meta["desc"].casefold()
+    if suffix not in RASTER | {".wav"}:
+        return True
+    if re.search(r"taskbar|wallpaper|registry|firmware|bootable|disk image|screenshot|screen capture|webcam|desktop capture|file manager|remote control|photo recovery", description):
+        return False
+    if suffix == ".wav":
+        return bool(re.search(SOUND_EDIT, description)) and not re.search(
+            r"tag editor|tagging|headset|interface|firmware|driver|remote|mixer control|subtitle", description
+        )
     return bool(re.search(
         r"image|photo|picture|graphics?|drawing|paint|raster|bitmap|pixel|animation|illustrat|texture|图像|照片|绘图",
         description,
     ))
+
+
+def rank_candidates(pool, name, suggestions, memory):
+    suffix = Path(name).suffix.lower()
+    history = memory.get("capabilities", {})
+    scores = {}
+    for key, d in pool.items():
+        if not appropriate(name, d):
+            continue
+        desc = d["desc"]
+        signals = d.get("signals", [])
+        prior = history.get(key, {}).get(str(d.get("version")), {})
+        score = max(1, 8 - suggestions.index(key)) if key in suggestions else 0
+        if suffix in RASTER:
+            if re.search(PICTURE_EDIT, desc) or re.search(r"(?i)\(paint\)", desc):
+                score += 3
+            elif re.search(PICTURE_VIEW, desc):
+                score += 1
+            if "geometry" in signals:
+                score += 10 if "save" in signals else 4
+        elif suffix == ".wav":
+            score += 2 + 6 * ("waveform" in signals)
+        elif suffix in TEXT_EXTENSIONS:
+            if re.search(TEXT_EDIT, desc) and not re.search(r"(?i)read.only|console|command.line|terminal", desc):
+                score += 2
+            if "multiline" in signals:
+                score += 5
+        if score == 0:
+            continue
+        if d.get("single"):
+            score += 3
+        for ext, stats in prior.items():
+            if ext == suffix or (suffix in TEXT_EXTENSIONS and ext in TEXT_EXTENSIONS) or (suffix in RASTER and ext in RASTER):
+                weight = 1 if ext == suffix else 0.45
+                score += weight * (12 * min(2, stats["written"]) - 5 * min(2, stats["failed"] + stats["unbound"]))
+        scores[key] = score
+    return sorted(scores, key=lambda k: (-scores[k], pool[k].get("bytes", 0)))
+
+
+def signal_probe(data):
+    """Extract hints locally from a bounded executable sample. No loading or execution."""
+    sample = data.lower().replace(b"\0", b"")
+    tokens = {
+        "geometry": (b"rotate left", b"rotate right", b"rotate 90", b"flip horizontal", b"rotate clockwise", b"rotate counter", b"mirror horizontally"),
+        "save": (b"save as", b"save image", b"save file", b"save changes", b"saveas", b"ctrl+s"),
+        "waveform": (b"reverse audio", b"invert phase", b"swap channels", b"reverse selection"),
+        "multiline": (b"scintilla", b"richedit50w", b"richedit20w"),
+    }
+    return [label for label, words in tokens.items() if any(w in sample for w in words)]
 
 
 def elect(pool, goal, names, learned=None):
@@ -79,7 +147,21 @@ def elect(pool, goal, names, learned=None):
     key = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     prior = (learned or {}).get("plan", {})
     same = prior.get("key") == key
-    result = prior if same else discovery.decide(PICK, data, [])
+    caps = (learned or {}).get("capabilities", {})
+    proven = {
+        n: [k for k, d in pool.items() if appropriate(n, d)
+            and caps.get(k, {}).get(str(d.get("version")), {}).get(Path(n).suffix.lower(), {}).get("written")]
+        for n in names
+    }
+    if same:
+        result = prior
+    elif all(proven.values()) and len({k for keys_ in proven.values() for k in keys_}) >= len(names):
+        result = {"choices": proven}
+    else:
+        try:
+            result = discovery.decide(PICK, data, [])
+        except RuntimeError:
+            result = {}
     choices = {}
     proposals = result.get("choices")
     for n in names:
@@ -87,18 +169,11 @@ def elect(pool, goal, names, learned=None):
         if not isinstance(suggested, list):
             suggested = []
         candidates = [k for k in suggested if isinstance(k, str) and k in pool and appropriate(n, pool[k])]
-        # Missing nominations are not evidence of incompatibility. Cross-check the manifest.
-        if Path(n).suffix.lower() in TEXT_EXTENSIONS:
-            local = [
-                k for k, d in pool.items()
-                if re.search(r"(?i)(?:text|code|programming|source)[ -]+editor|notepad|syntax highlighting|scintilla|text-editing|plain-text", d["desc"])
-                and not re.search(r"(?i)read.only|console|command.line|terminal", d["desc"])
-            ]
-            candidates.extend(sorted(local, key=lambda k: pool[k].get("bytes", 0)))
-        elif not candidates and not same:
-            retry = discovery.decide(PICK, dict(data, inputs=[n], required_keys=[n]), [])
-            candidates.extend(k for k in retry.get("choices", {}).get(n, []) if k in pool and appropriate(n, pool[k]))
-        choices[n] = list(dict.fromkeys(candidates))[:6 if "archive_mb" in data else 9]
+        ranked = rank_candidates(pool, n, candidates, learned or {})
+        if same:
+            ranked = list(dict.fromkeys(candidates + ranked))
+        limit = 7 if "archive_mb" in data else 5
+        choices[n] = ranked[:limit]
     return dict(choices=choices, key=key, reused=same, count=len(brief))
 
 
@@ -121,6 +196,8 @@ import seek
 
 
 def package(cache, meta):
+    if meta.get("single"):
+        return cache / (meta["digest"] + ".portable")
     suffix = ".7z" if meta["url"].split("#")[0].lower().endswith(".7z") else ".zip"
     return cache / (meta["digest"] + suffix)
 
@@ -143,7 +220,12 @@ def check_header(f):
         raise ValueError("Not a Windows GUI executable")
 
 
-def screen_release(path, d):
+def screen_release(path, d, probe=False):
+    if d.get("single"):
+        if path.stat().st_size > 260 << 20 or path.is_symlink():
+            raise ValueError("Unexpected portable file")
+        with gui_binary(path).open("rb") as stream:
+            return signal_probe(stream.read(12 << 20)) if probe else []
     discovery.preflight(path, d)
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as z:
@@ -153,11 +235,24 @@ def screen_release(path, d):
                 raise ValueError("Ambiguous or encrypted executable")
             with z.open(matches[0]) as stream:
                 check_header(stream)
+                if probe:
+                    stream.seek(0)
+                    return signal_probe(stream.read(12 << 20))
+    return []
 
 
 def unpack(cache, d, tmp):
     """Extract a checked archive once, inside the disposable worker folder."""
     p = package(cache, d)
+    if d.get("single"):
+        if p.stat().st_size > 260 << 20 or p.is_symlink() or Path(d["exe"]).name != d["exe"]:
+            raise ValueError("Unexpected portable file")
+        tmp.mkdir()
+        dest = tmp / d["exe"]
+        shutil.copyfile(p, dest)
+        if hashlib.sha256(dest.read_bytes()).hexdigest() != d["digest"]:
+            raise ValueError("Changed portable executable")
+        return gui_binary(dest)
     if p.suffix == ".zip":
         return gui_binary(discovery.materialize(cache, dict(d, limit=260 << 20), tmp))
     if p.stat().st_size > 260 << 20 or hashlib.sha256(p.read_bytes()).hexdigest() != d["digest"]:
@@ -216,8 +311,15 @@ def candidates(cache, exclude, additional=None):
             raise ValueError("Bad catalog entry")
         if not re.fullmatch(r"[\w .+-]+\.exe", d["exe"], re.I) or not d["url"].startswith("https://"):
             raise ValueError("Bad release")
+        single = d.get("portable") is True
+        if single and (
+            not d.get("manifest", "").startswith("https://raw.githubusercontent.com/microsoft/winget-pkgs/")
+            or d["url"].split("/")[-1].casefold() != d["exe"].casefold()
+            or re.search(r"(?i)setup|install|updat|launcher|unpack|extract|driver", d["exe"])
+        ):
+            raise ValueError("Unconfirmed portable entry")
         pool[k] = {key: d[key] for key in ("exe", "version", "desc", "digest", "url")} | dict(
-            assets=True, limit=260 << 20
+            assets=True, limit=260 << 20, single=single
         )
     return pool
 
@@ -246,7 +348,7 @@ def prepare(cache, pool, goals):
                 raise ValueError("Unexpected archive")
             if hashlib.sha256(dest.read_bytes()).hexdigest() != meta["digest"]:
                 raise ValueError("Changed archive")
-            screen_release(dest, meta)
+            receipt["signals"] = screen_release(dest, meta, probe=True)
             receipt["eligible"] = True
         except Exception as err:
             receipt["error"] = type(err).__name__ + ": " + str(err).split("https://")[0][:112]
@@ -254,6 +356,7 @@ def prepare(cache, pool, goals):
 
     pending = list(goals)
     with ThreadPoolExecutor(4) as workers:
+        accepted = {}
         for _ in range(3):
             remaining = {k: v for k, v in pool.items() if k not in results}
             if not pending or not remaining:
@@ -272,10 +375,16 @@ def prepare(cache, pool, goals):
             results.update(workers.map(fetch, distinct.values()))
             for k in chosen:
                 results[k] = results[distinct[pool[k]["digest"]]]
-            pending = [
-                spec for spec, plan in zip(pending, proposals)
-                if any(sum(results[k]["eligible"] for k in plan["choices"].get(n, [])) < 3 for n in spec["names"])
-            ]
+            retry = []
+            for spec, plan in zip(pending, proposals):
+                counts = []
+                for n in spec["names"]:
+                    found = accepted.setdefault((spec["goal"], n), set())
+                    found.update(pool[k]["digest"] for k in plan["choices"].get(n, []) if results[k]["eligible"])
+                    counts.append(len(found))
+                if any(count < 3 for count in counts):
+                    retry.append(spec)
+            pending = retry
     return dict(available=len(pool), rounds=rounds, fetch=results,
                 wall=round(time.monotonic() - started, 3))
 
@@ -287,7 +396,7 @@ def choose(cache, goal, names, exclude, memory, additional=None):
 
     def screen_package(k):
         try:
-            screen_release(package(cache, pool[k]), pool[k])
+            pool[k]["signals"] = screen_release(package(cache, pool[k]), pool[k])
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
 
@@ -334,13 +443,13 @@ def window(p):
 def start(cache, tmp, work, meta, key, n):
     clock = time.perf_counter()
     p = roam.launch(cache, tmp / key, dict(meta, canvas=True, native_surface=True), work / n, extract=unpack)
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + 8
     while time.monotonic() < limit and p.poll() is None:
         bound = editor_process(p)
         try:
             h = window(bound)
             if h and min(gui.GetClientRect(h)[2:]) > 70:
-                time.sleep(0.8)
+                time.sleep(0.35)
                 if window(bound):
                     return bound, seek.ms(clock)
         except gui.error as e:
@@ -764,6 +873,9 @@ def screen(app, bridge, out, idx, cache):
             )
     if dialog:
         data["children"] = [(c, r) for _, c, _, r in roam.children(h)][:12]
+    if not dialog and src.suffix.lower() in RASTER | {".wav"} and src.is_file():
+        ops = cache.get(("expected", n), ())
+        data["capability"] = canvas_probe(src, im, choices, ops)
     data["windows"] = [(gui.GetClassName(w), list(gui.GetClientRect(w)[2:])) for w in present(p)]
     return h, im, choices, data
 
@@ -1163,6 +1275,15 @@ def predict(n, state, effect, history):
     ):
         compact["items"] = {k: v for k, v in items.items() if v.startswith("command")}
     query = dict(target=n, objective=effect, view=compact, history=attempts, latest=history[-1:] or None)
+    capability = state.get("capability", {})
+    if capability and state["view"] == "editor":
+        query["canvas"] = (
+            "capability.controls 为本窗口真实检测到的能力。visible=source 表示仍看到原件，"
+            "partial 表示只匹配前 matched 个变换，target 表示已匹配全部变换，应只提交。"
+            "以独立验算的结果为目标。不能因为标题相符就推定已完成。"
+        )
+        if capability.get("visible") == "target":
+            compact["items"] = {k: v for k, v in items.items() if re.search("(?i)save|保存", v)}
     if state.get("entries"):
         compact["items"] = {k: v for k, v in items.items() if v.startswith(("item ", "ocr "))}
         query["context"] = (
@@ -1572,7 +1693,11 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         else:
             raise ValueError("Unbound action")
         event["actions"].append(label)
-        if op == "click" and items[str(choice)][3] == "row":
+        if (op == "click" and items[str(choice)][3] == "row") or (
+            data.get("capability", {}).get("visible") in ("source", "partial")
+            and data.get("capability", {}).get("controls", {}).get(str(choice))
+            and op == "click" and not relay.persist(label)
+        ):
             break
         time.sleep(0.14)
     if event.get("member_confirmed"):
@@ -1608,6 +1733,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         event["written"] = True
         return None
     after = screen(app, bridge, out, len(log["steps"][n]), cache)
+    if after[3].get("capability"):
+        event["visible"] = after[3]["capability"].get("visible", "unknown")
     if "shift" in request:
         if h != base or after[0] != base:
             raise ValueError("Grid context changed")
@@ -1736,13 +1863,40 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
 lock = threading.Lock()
 
 
-def picture_bound(path, frame):
+def canvas_probe(path, frame, items, ops=()):
+    """Compare bounded source and target hypotheses to the live, owned client area."""
+    options = {}
+    for key, (label, _, _, kind, _) in items.items():
+        if kind in ("command", "MenuItem", "Button", "SplitButton", "ocr") and re.search(
+            r"(?i)rotat|mirror|flip|transpose|invert|gr[ae]y|reverse|swap|channel|orientation|save|旋转|转动|镜像|翻转|倒放|反相|反向|声道|灰度|保存", label
+        ):
+            options[key] = label
+    info = {"controls": options}
+    if path.suffix.lower() in RASTER:
+        if picture_bound(path, frame):
+            info["visible"] = "source"
+        if ops:
+            matched = [i for i in range(len(ops), 0, -1) if picture_bound(path, frame, ops[:i])]
+            if matched and "visible" not in info:
+                info.update(visible="target" if matched[0] == len(ops) else "partial", matched=matched[0])
+            elif matched:
+                info["visible"] = "ambiguous"
+    return info if options or info.get("visible") else {}
+
+
+def picture_bound(path, frame, ops=()):
     """Require scattered matches and pixel agreement on the entire visible original."""
     import cv2
     import numpy as np
 
     with Image.open(path) as original:
-        a = np.asarray(original.convert("RGB"))
+        if original.width * original.height > 12_000_000:
+            return False
+        target_image = original.convert("RGB")
+        for op in ops:
+            target_image = (target_image.convert("L").convert("RGB") if op == "gray"
+                            else target_image.transpose(proof.TRANSFORMS[op]))
+        a = np.asarray(target_image)
     b = np.asarray(frame.convert("RGB"))
     orb = cv2.ORB_create(nfeatures=1800)
     ka, da = orb.detectAndCompute(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), None)
@@ -1770,8 +1924,10 @@ def picture_bound(path, frame):
 
 
 def load_window(p, n, bridge, original=None):
-    limit = time.monotonic() + 6
+    limit = time.monotonic() + 4
     while time.monotonic() < limit:
+        if p.poll() is not None:
+            break
         try:
             wins = roam.handles(p)
         except gui.error:
@@ -2110,6 +2266,9 @@ def reconcile_objectives(work, audit, supplied):
     for n, ops in audit["images"].items():
         work[n]["expected_pixels"] = ops
         work[n]["effect"] += "。独立核验的像素目标（顺序执行）：" + ", ".join(ops)
+    for n, ops in audit.get("audio", {}).items():
+        work[n]["expected_audio"] = ops
+        work[n]["effect"] += "。独立核验的波形目标（顺序执行）：" + ", ".join(ops)
     return corrections
 
 
@@ -2162,16 +2321,20 @@ def run(tmp, x, port):
         record()
 
     sizes = proof.geometry(out / "inputs", names)
+    if set(texts) | set(sizes) != set(names):
+        sizes = {n: info for n, info in sizes.items() if info.get("kind") != "audio"}
+    pictures = {n for n in sizes if sizes[n].get("kind") != "audio"}
     supplied = dict(texts)
     with ThreadPoolExecutor(6 if parallel else 1) as ex:
         rules = None
         if texts or sizes:
             rules = ex.submit(timed, "audit", "both", proof.derive, goal, supplied, sizes)
         plan_text = None
-        if set(texts) == set(names):
-            numbered = {n: dict(source_rows={str(i): v for i, v in enumerate(texts[n], 1)}) for n in names}
+        if set(texts) | set(sizes) == set(names):
+            numbered = {n: dict(source_rows={str(i): v for i, v in enumerate(texts[n], 1)})
+                        if n in texts else dict(dimensions=sizes[n]) for n in names}
             plan_text = ex.submit(timed, "reason", "both", draft, goal, numbered, memory)
-        loading = None if set(texts) == set(names) else ex.submit(
+        loading = None if plan_text else ex.submit(
             planner.request,
             port,
             "generate",
@@ -2192,11 +2355,11 @@ def run(tmp, x, port):
             bridge_tool = panels.Bridge(building.result())
             try:
                 try:
-                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in sizes else None)
+                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in pictures else None)
                 except gui.error as e:
                     if e.winerror != 1400:
                         raise
-                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in sizes else None)
+                    h = load_window(p, n, bridge_tool, out / "inputs" / n if n in pictures else None)
                 return n, p, h
             except Exception:
                 if p.poll() is None:
@@ -2211,7 +2374,8 @@ def run(tmp, x, port):
                     if candidate != k and candidate in reserved:
                         continue
                     reserved.add(candidate)
-                    item = dict(name=n, id=candidate, started=seek.ms(start_at))
+                    item = dict(name=n, id=candidate, version=str(pool[candidate]["version"]),
+                                signals=pool[candidate].get("signals", []), started=seek.ms(start_at))
                     log["attempts"].append(item)
                 try:
                     app = bind(n, candidate)
@@ -2318,7 +2482,7 @@ def run(tmp, x, port):
                     record()
                     continue
             save(n, s)
-            if n in texts and not s[3].get("grid") and s[0] == a[2]:
+            if ((n in texts and not s[3].get("grid")) or n in sizes and s[3].get("capability")) and s[0] == a[2]:
                 vis[n] = ex.submit(dict)
             else:
                 if loading:
@@ -2360,7 +2524,7 @@ def run(tmp, x, port):
             if n in sizes:
                 seen[n]["dimensions"] = sizes[n]
             seen[n]["bands"] = [v for v in data["items"].values() if v.startswith("region ")]
-        if plan_text and set(texts) == set(names) and not plan_text.exception():
+        if plan_text and set(texts) | set(sizes) == set(names) and not plan_text.exception():
             log["objectives"] = plan_text.result()
             log["overlapped_reason"] = parallel
         else:
@@ -2368,9 +2532,11 @@ def run(tmp, x, port):
         if rules:
             try:
                 audit = log["audit"] = rules.result()
-                if set(supplied) | set(sizes) == set(names) and set(audit["keep"]) | set(audit["images"]) != set(names):
+                if set(supplied) | set(sizes) == set(names) and set(audit["keep"]) | set(audit["images"]) | set(audit.get("audio", {})) != set(names):
                     raise ValueError("Missing independent check")
                 log["corrections"] = reconcile_objectives(log["objectives"], audit, supplied)
+                for n, ops in audit["images"].items():
+                    text_cache["expected", n] = ops
             except (ValueError, RuntimeError) as err:
                 log["errors"]["verification"] = str(err)[:100]
                 record()
@@ -2446,6 +2612,11 @@ def run(tmp, x, port):
                         log["steps"][n][-1]["pixels_verified"] = confirmed
                         if not confirmed:
                             raise ValueError("Saved pixels violate the target")
+                    if nxt is None and n in log.get("audit", {}).get("audio", {}):
+                        confirmed = proof.audio_matches(out / "inputs" / n, work / n, log["audit"]["audio"][n])
+                        log["steps"][n][-1]["samples_verified"] = confirmed
+                        if not confirmed:
+                            raise ValueError("Saved samples violate the target")
                     save(n, nxt)
                     hist = log["steps"][n]
                     if stalled(hist):

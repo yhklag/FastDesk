@@ -1,0 +1,122 @@
+"""Offline checks for opt-in portable memory."""
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import skillstore
+import stagebench
+
+
+class SkillStoreTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "history.json"
+        name = self.name = "Private.BMP"
+        self.trace = dict(
+            passed=True,
+            software={name: "artist"},
+            versions={"artist": "1.0"},
+            attempts=[dict(name=name, id="artist", bound=True)],
+            steps={name: [dict(written=True, actions=["raw secret data"])]},
+            checks={name: dict(ok=True)},
+            errors={},
+        )
+        self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
+                           hints={name: "raw secret data"})
+
+    def test_history_separates_versions_and_drops_raw_hints(self):
+        self.assertEqual(skillstore.load(self.path), dict(skills=[], capabilities={}))
+        self.assertFalse(self.path.exists())
+        self.lesson["skills"].extend([dict(origin="artist", rule=r"Open C:\Users\Private.BMP"),
+                                     dict(origin="artist", rule="Click (31, 42)")])
+        for version in ["1.0", "1.0", "2.0"]:
+            self.trace["versions"]["artist"] = version
+            skillstore.update(self.path, self.trace, self.lesson)
+        memory = skillstore.load(self.path)
+        self.assertEqual(memory["skills"], [dict(rule="核对结果再保存", origin="artist")])
+        versions = memory["capabilities"]["artist"]
+        self.assertEqual(versions["1.0"][".bmp"]["written"], 2)
+        self.assertEqual(versions["2.0"][".bmp"]["written"], 1)
+        self.assertNotRegex(self.path.read_text("utf8"), "Private|secret|xy|31|42")
+
+    def test_incomplete_trial_is_not_negative_evidence_against_untried_editor(self):
+        self.trace.update(passed=False, errors={"other.csv": "No compatible editor"})
+        self.trace["steps"][self.name] = []
+        self.trace["checks"][self.name]["ok"] = False
+        self.trace["attempts"].append(dict(name=self.name, id="other", version="3", error="not bound"))
+        memory = skillstore.update(self.path, self.trace, self.lesson)
+        self.assertFalse(memory["skills"])
+        caps = memory["capabilities"]
+        self.assertEqual(caps["other"]["3"][".bmp"]["unbound"], 1)
+        self.assertEqual(caps["artist"]["1.0"][".bmp"],
+                         dict(bound=1, unbound=0, written=0, failed=0, uncertain=1))
+
+    def test_only_verified_winner_can_teach(self):
+        name = self.name
+        self.trace["attempts"].insert(0, dict(name=name, id="old", bound=True, version="4"))
+        self.trace["runs"] = [dict(name=name, editor="old", error="mismatch")]
+        self.trace["steps"][name].insert(0, dict(editor="artist", actions=["switch editor"]))
+        self.lesson["skills"].append(dict(rule="unsafe rule", origin="old"))
+        memory = skillstore.update(self.path, self.trace, self.lesson)
+        self.assertEqual(memory["capabilities"]["old"]["4"][".bmp"]["failed"], 1)
+        self.assertEqual([s["origin"] for s in memory["skills"]], ["artist"])
+
+    def test_wrong_output_and_interrupted_save(self):
+        self.trace["checks"][self.name]["ok"] = False
+        memory = skillstore.update(self.path, self.trace, self.lesson)
+        self.assertFalse(memory["skills"])
+        self.assertEqual(memory["capabilities"]["artist"]["1.0"][".bmp"]["failed"], 1)
+        with patch.object(skillstore.os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            skillstore.update(self.path, self.trace, self.lesson)
+        self.assertEqual(skillstore.load(self.path), memory)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_never_overwrite_unrelated_files(self):
+        self.path.write_text("{}", "utf8")
+        with self.assertRaises(ValueError):
+            skillstore.update(self.path, self.trace, self.lesson)
+        self.assertEqual(self.path.read_text("utf8"), "{}")
+
+    def test_reject_untrusted_fields_and_invalid_counts(self):
+        skillstore.update(self.path, self.trace, self.lesson)
+        raw = self.path.read_text("utf8")
+        for invalid in ['"rule":"Click (31, 42)"', '"actions":["replay"]']:
+            data = json.loads(raw)
+            data["skills"][0].update(json.loads("{" + invalid + "}"))
+            self.path.write_text(json.dumps(data), "utf8")
+            with self.assertRaises(ValueError):
+                skillstore.load(self.path)
+        self.path.write_text(raw.replace('"bound": 1', '"bound": -1'), "utf8")
+        with self.assertRaises(ValueError):
+            skillstore.load(self.path)
+
+    def test_cli_opt_in_and_repeat(self):
+        def trial(root, out, *args):
+            out.mkdir()
+            (out / "trace.json").write_text(json.dumps(self.trace), "utf8")
+            return dict(passed=True)
+
+        with patch.object(stagebench.ensemble, "candidates", return_value={"a": {}, "b": {}}), patch.object(
+            stagebench.ensemble, "package", return_value=Path(__file__)
+        ), patch.object(stagebench, "trial", side_effect=trial) as run, patch.object(
+            stagebench.ensemble, "learn", return_value=self.lesson
+        ) as learn, patch("sys.stdout", new_callable=io.StringIO):
+            for i in range(3):
+                args = ["stagebench.py", str(self.root), str(self.root / str(i)), "--task", "2", "--run-portable"]
+                if i:
+                    args.extend(["--memory-file", str(self.path)])
+                with patch("sys.argv", args):
+                    stagebench.main()
+                memo = run.call_args.args[6]
+                if i < 2:
+                    self.assertFalse(memo)
+                else:
+                    self.assertEqual(memo["capabilities"]["artist"]["1.0"][".bmp"]["written"], 1)
+                    self.assertTrue(memo["skills"])
+                self.assertEqual(learn.call_count, i)
