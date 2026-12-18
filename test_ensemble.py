@@ -670,5 +670,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(stagebench.check_copies(out, trace, [n], original)[n]["ok"])
             trace["audit"] = dict(keep={n: [1, 3]}, filters={n: {}})
             self.assertTrue(stagebench.check_copies(out, trace, [n], original)[n]["ok"])
+            alias = out / "inputs" / ".."
+            self.assertTrue(stagebench.check_copies(alias, trace, [n], original)[n]["ok"])
             a.write_text("key\n03\n02", "utf8")
             self.assertFalse(stagebench.check_copies(out, trace, [n], original)[n]["ok"])

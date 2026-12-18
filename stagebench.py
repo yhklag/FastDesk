@@ -425,7 +425,7 @@ def check_copies(out, trace, names, original):
         before, after = out / "inputs" / n, out / "delivery" / n
         ok = False
         if (after.is_file() and not after.is_symlink() and after.stat().st_nlink == 1
-                and after.resolve().parent == out / "delivery" and digest(before) == original[n]
+                and after.resolve().parent == out.resolve() / "delivery" and digest(before) == original[n]
                 and digest(after) != original[n] and any(e.get("written") for e in trace["steps"][n])):
             if n in audit.get("keep", {}):
                 rows = ensemble.lines_for_edit(before)
