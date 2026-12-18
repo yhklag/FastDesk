@@ -60,6 +60,17 @@ def catalog(cache, exclude=()):
 PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入列出所有可用备选，至多四个。只需保留或去除若干原始行的纯文本（含字幕、表格数据、配置、标记文本），首选支持标准行选择、原样保留格式的通用文本编辑器，不要选择可能自动格式化或预览的专用程序。优先有标准原生控件和菜单的兼容程序。优先可靠的原生界面与直接保存，排除只读和预览器。处理图像和音视频必须确实支持所需图形或声音编辑，不能使用源码编辑器。纯文本和结构化文本若只需保留原行，任何支持普通文本的编辑器都可以，不受扩展名限制。考虑不同技术栈，包含有标准键盘操作的轻量编程编辑器。多个输入都可用同类软件，但需各有不同的备选。绝不选目录之外的程序。"""
 
 
+def appropriate(name, meta):
+    """A document title in a text editor does not prove it can edit pixels."""
+    if Path(name).suffix.casefold() not in (".png", ".bmp", ".tif", ".tiff", ".jpg", ".jpeg", ".webp", ".gif"):
+        return True
+    description = meta["desc"].casefold()
+    return bool(re.search(
+        r"image|photo|picture|graphics?|drawing|paint|raster|bitmap|pixel|animation|illustrat|texture|图像|照片|绘图",
+        description,
+    ))
+
+
 def elect(pool, goal, names, learned=None):
     brief = {k: d["desc"][:104] for k, d in pool.items()}
     data = dict(goal=goal, inputs=sorted(names), available=brief)
@@ -72,7 +83,9 @@ def elect(pool, goal, names, learned=None):
     if not same and any(not any(k in pool for k in result["choices"].get(n, [])) for n in names):
         result = discovery.decide(PICK, dict(data, inputs=names, required_keys=names), [])
     choices = {
-        n: list(dict.fromkeys(k for k in result["choices"].get(n, []) if k in pool))[:4] for n in names
+        n: list(dict.fromkeys(
+            k for k in result["choices"].get(n, []) if k in pool and appropriate(n, pool[k])
+        ))[:4] for n in names
     }
     return dict(choices=choices, key=key, reused=same, count=len(brief))
 
@@ -2090,7 +2103,7 @@ def run(tmp, x, port):
                 finally:
                     item["ended"] = seek.ms(start_at)
             with attempts_lock:
-                unused = {key: d for key, d in pool.items() if key not in reserved}
+                unused = {key: d for key, d in pool.items() if key not in reserved and appropriate(n, d)}
             if unused and depth < 2:
                 proposed = elect(unused, goal, [n])["choices"].get(n, [])
                 log["runs"].append(dict(name=n, alternatives=proposed, failure=last))

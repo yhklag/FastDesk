@@ -596,3 +596,13 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(result["fetch"]["console"]["eligible"])
             self.assertTrue(result["fetch"]["gui"]["eligible"])
             self.assertEqual(len(result["rounds"]), 2)
+
+    def test_image_election_cannot_fall_back_to_plain_text(self):
+        pool = {"writer": {"desc": "Text editor"}, "canvas": {"desc": "Photo editor"}}
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {
+            "x.bmp": ["writer", "canvas"], "y.txt": ["writer"]
+        }}):
+            plan = ensemble.elect(pool, "edit", ["x.bmp", "y.txt"])
+        self.assertEqual(plan["choices"], {"x.bmp": ["canvas"], "y.txt": ["writer"]})
+        self.assertFalse(ensemble.appropriate("x.BMP", pool["writer"]))
+        self.assertTrue(ensemble.appropriate("x.md", pool["writer"]))
