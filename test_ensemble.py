@@ -12,6 +12,38 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_texture_preview_uses_entire_canvas(self):
+        import numpy as np
+
+        y, x = np.indices((180, 240))
+        tile = ((x // 15 + y // 9) % 2 * 42 + 110 + y // 3).astype("uint8")
+        src = np.stack([tile, tile, tile], axis=-1)
+        view = Image.new("RGB", (430, 312), "white")
+        view.paste(Image.fromarray(src).resize((220, 165)), (18, 87))
+        self.assertTrue(ensemble.framed_preview(src, np.asarray(view)))
+        self.assertFalse(ensemble.framed_preview(src[::-1], np.asarray(view)))
+        view.paste("gray", (18, 87, 93, 161))
+        self.assertFalse(ensemble.framed_preview(src, np.asarray(view)))
+
+    def test_download_deadline_survives_trickle(self):
+        with patch("urllib.request.urlopen") as fetch, patch.object(
+                ensemble.time, "monotonic", side_effect=[0, 0, 3]):
+            reply = fetch.return_value.__enter__.return_value
+            reply.url, reply.status, reply.headers = "https://example.org/", 200, {}
+            reply.read1.return_value = b"x"
+            with self.assertRaises(TimeoutError):
+                ensemble.fetch_release(reply.url, 2)
+            reply.read1.assert_called_once()
+
+    def test_learned_file_rejection_outweighs_single_slow_start(self):
+        pool = {n: dict(desc="Text editor", version="1") for n in ("a", "b")}
+        history = {n: {"1": {".csv": dict(written=0, failed=0, unbound=1, evidence={reason: 1})}}
+                   for n, reason in zip(pool, ("format", "startup"))}
+        self.assertEqual(ensemble.rank_candidates(pool, "v.csv", ["a", "b"], dict(capabilities=history)), ["b", "a"])
+        for item in pool.values():
+            item["version"] = "2"
+        self.assertEqual(ensemble.rank_candidates(pool, "v.csv", ["a", "b"], dict(capabilities=history)), ["a", "b"])
+
     def test_editor_pool_checks_medium_and_unique_names(self):
         pool = {
             "photo": dict(desc="Photo editor", exe="Painter One.exe"),

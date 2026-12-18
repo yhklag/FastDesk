@@ -30,6 +30,19 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_failure_categories_and_verified_break_only(self):
+        self.trace["attempts"].append(dict(id="other", version="2", name=self.name, error="unsupported private data"))
+        self.trace["steps"][self.name][0].update(verified=True, separator="shift+enter")
+        skillstore.update(self.path, self.trace, self.lesson)
+        counts = skillstore.load(self.path)["capabilities"]
+        self.assertEqual(counts["other"]["2"][".bmp"]["evidence"], {"format": 1})
+        self.assertEqual(counts["artist"]["1.0"][".bmp"]["evidence"], {"soft_break": 1})
+        self.assertNotIn("private", self.path.read_text("utf8").lower())
+        raw = self.path.read_text("utf8").replace('"soft_break"', '"raw_data"')
+        self.path.write_text(raw, "utf8")
+        with self.assertRaises(ValueError):
+            skillstore.load(self.path)
+
     def test_history_separates_versions_and_drops_raw_hints(self):
         self.assertEqual(skillstore.load(self.path), dict(skills=[], capabilities={}))
         self.assertFalse(self.path.exists())

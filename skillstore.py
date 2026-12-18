@@ -11,6 +11,26 @@ _FORMAT = "fastdesk-skills-v1"
 _COUNTS = ("bound", "unbound", "written", "failed", "uncertain")
 
 
+_CAUSES = {
+    "format": r"rejected file|unsupported|read.only",
+    "startup": r"no editor window|already running|archive",
+    "binding": r"binding|unbound|active editor|focus",
+    "selection": r"selection|trial edit|buffer",
+    "effect": r"canvas|pixels|samples|content transformation",
+    "commit": r"readback|mismatch|unexpected text|save|destination",
+    "navigation": r"step budget|repeated|progress|grounded|modal",
+}
+
+
+def failure_cause(error):
+    return next((k for k, rx in _CAUSES.items() if re.search(rx, str(error), re.I)), "other")
+
+
+def _count(counts, key):
+    evidence = counts.setdefault("evidence", {})
+    evidence[key] = evidence.get(key, 0) + 1
+
+
 def _safe_rule(rule):
     # Refuse filenames, paths, numbers, coordinates and literal quoted content.
     return (isinstance(rule, str) and 1 <= len(rule.strip()) <= 145
@@ -29,7 +49,12 @@ def _valid(skills, caps):
             for suffix, counts in extensions.items():
                 if not re.fullmatch(r"\.\w{1,16}", suffix) or not isinstance(counts, dict):
                     return False
-                if set(counts) != set(_COUNTS) or any(type(n) is not int or n < 0 for n in counts.values()):
+                if set(counts) - {"evidence"} != set(_COUNTS):
+                    return False
+                evidence = counts.get("evidence", {})
+                if not isinstance(evidence, dict) or set(evidence) - set(_CAUSES) - {"other", "soft_break"}:
+                    return False
+                if any(type(n) is not int or n < 0 for n in [*(counts[k] for k in _COUNTS), *evidence.values()]):
                     return False
     return all(isinstance(s, dict) and set(s) == {"origin", "rule"} and isinstance(s["origin"], str)
                and s["origin"] in caps and _safe_rule(s["rule"]) for s in skills)
@@ -51,7 +76,7 @@ def load(path):
 
 def _record(memory, trace, lesson):
     successful = set()
-    failures = {(r["name"], r["editor"]) for r in trace.get("runs", []) if r.get("editor") and r.get("error")}
+    failures = {(r["name"], r["editor"]): r["error"] for r in trace.get("runs", []) if r.get("editor") and r.get("error")}
     for attempt in trace.get("attempts", []):
         name, app = attempt["name"], attempt["id"]
         version = str(attempt.get("version") or trace.get("versions", {}).get(app, ""))
@@ -60,6 +85,8 @@ def _record(memory, trace, lesson):
         counts = caps.setdefault(ext, dict.fromkeys(_COUNTS, 0))
         if not attempt.get("bound"):
             counts["unbound" if attempt.get("error") else "uncertain"] += 1
+            if attempt.get("error"):
+                _count(counts, failure_cause(attempt["error"]))
             continue
         counts["bound"] += 1
         final = trace.get("software", {}).get(name) == app
@@ -71,8 +98,12 @@ def _record(memory, trace, lesson):
         exhausted = final and trace.get("errors", {}).get(name) == "Step budget exhausted"
         if (name, app) in failures or (written and check is False) or exhausted:
             counts["failed"] += 1
+            reason = failures.get((name, app), "step budget" if exhausted else "readback")
+            _count(counts, failure_cause(reason))
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if any(e.get("verified") and e.get("separator") == "shift+enter" for e in events[start:]):
+                _count(counts, "soft_break")
             successful.add(app)
         else:
             # Another input could have prevented this editor from even attempting a save.

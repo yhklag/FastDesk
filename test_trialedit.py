@@ -117,3 +117,71 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale"):
             self.run_probe()
         self.assertFalse(self.changes)
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.path = folder / "delivery" / "copy.tsv"
+        self.rows = ["p\tq", "x\ty", "1\t2", "a\tb"]
+        self.kept = [self.rows[i] for i in [0, 3, 2]]
+        for part in ("delivery", "inputs"):
+            (folder / part).mkdir()
+            (folder / part / self.path.name).write_text("\n".join(self.rows), "utf8")
+        self.steps = []
+        self.app = self.path.name, object(), 3
+        self.state = (3, None, None, {"key": "init"})
+        self.response = dict(rect=[10, 2, 110, 28], percent=4)
+        for module, attr, value in (
+            (ensemble.roam, "private_desktop", None),
+            (ensemble.roam, "render", None),
+            (ensemble.gui, "GetWindowText", self.path.name),
+            (ensemble, "target", 3),
+            (ensemble, "focus_child", 4),
+            (trialedit.time, "sleep", None),
+        ):
+            stack.enter_context(patch.object(module, attr, return_value=value))
+        self.post = stack.enter_context(patch.object(ensemble.gui, "PostMessage"))
+        stack.enter_context(patch.object(ensemble, "guarded_input", side_effect=self.key))
+        stack.enter_context(patch.object(ensemble, "frame_delta", side_effect=lambda *_: self.response))
+
+    def key(self, app, keys, event):
+        self.assertEqual(app, self.app)
+        event["actions"].extend(keys)
+        if keys == ["ctrl+s"]:
+            sep = "\n\n" if event["separator"] == "enter" else "\n"
+            self.path.write_text(sep.join(self.kept), "utf8")
+
+    def run_native(self):
+        return trialedit.try_native(self.app, self.state, self.rows, self.kept, self.path, self.steps)
+
+    def test_observed_paragraph_expansion_selects_alternative(self):
+        self.assertTrue(self.run_native())
+        self.assertEqual(self.path.read_text("utf8").splitlines(), self.kept)
+        self.assertEqual([event["separator"] for event in self.steps], ["enter", "shift+enter"])
+        self.assertTrue(self.steps[0]["mismatch"])
+        self.assertTrue(self.steps[-1]["verified"])
+        self.assertIn(9, [c.args[2] for c in self.post.call_args_list])
+
+    def test_no_selection_no_character_or_save(self):
+        self.response.clear()
+        self.assertFalse(self.run_native())
+        self.assertTrue(self.steps[0]["selection_unconfirmed"])
+        self.post.assert_not_called()
+        self.assertNotIn("ctrl+s", self.steps[0]["actions"])
+
+    def test_changed_focus_and_stale_input_fail_closed(self):
+        ensemble.focus_child.side_effect = [4, 7]
+        with self.assertRaisesRegex(ValueError, "focus"):
+            self.run_native()
+        self.post.assert_not_called()
+        self.path.write_text("changed", "utf8")
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.run_native()
+
+    def test_alternative_requires_specific_mismatch(self):
+        self.assertFalse(trialedit._extra_breaks(["a", "b", "c"], ["a", "c"]))
+        self.assertFalse(trialedit._extra_breaks(["a", "", "b"], ["a", "c"]))
+        self.assertFalse(trialedit._extra_breaks(["a"], ["a"]))
+        self.assertTrue(trialedit._extra_breaks(["a", "", "c"], ["a", "c"]))

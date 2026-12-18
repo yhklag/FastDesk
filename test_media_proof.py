@@ -24,6 +24,70 @@ class MediaProofTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.src, self.dst = Path(root.name) / "raw.wav", Path(root.name) / "done.wav"
 
+    def test_compound_range_still_checks_each_bound(self):
+        source = {"x": ["id,top,base", "a,8,4", "a,10,5", "b,10,4", "a,11,4", "a,10,2"]}
+        lo, hi = [["-", 2, 3], ">=", 5], [["-", 2, 3], "<=", 7]
+        rules = {"header": 1, "and": [[1, "==", "a"], [lo, hi]]}
+        with patch.object(proof.discovery, "decide", return_value={"filters": {"x": rules}}):
+            audit = proof.derive("", source, {})
+            self.assertEqual(audit["keep"], {"x": [1, 3, 5]})
+            self.assertEqual(audit["rows"], {})
+            rules["and"] = [[lo, hi] * 7]
+            with self.assertRaises(ValueError):
+                proof.derive("", source, {})
+
+    def test_compute_quoted_cells_filter_and_sort_by_result(self):
+        source = {"x": ["id,rate,units,note", '"a,b",1.005,1, ok ', 'z,6,2,"5"" bolt"', "j,3,0,-"]}
+        rules = {"header": 1, "and": [[3, ">", 0]], "sort": ["result", "desc", "number"],
+                 "compute": {"expr": ["*", 2, 3], "insert": 4, "name": "cost", "places": 2}}
+        with patch.object(proof.discovery, "decide", return_value={"filters": {"x": rules}}):
+            audit = proof.derive("Insert cost", source, {})
+        self.assertEqual(audit["keep"]["x"], [1, 3, 2])
+        self.assertEqual(audit["rows"]["x"], ["id,rate,units,cost,note", 'z,6,2,12.00,"5"" bolt"',
+                                               '"a,b",1.005,1,1.01, ok '])
+        self.assertEqual(source["x"][0], "id,rate,units,note")
+
+    def test_replace_and_insert_in_numeric_records_without_header(self):
+        self.assertEqual(proof.fields("untouched plain text"), ["untouched plain text"])
+        for sep in (" ", "|", "\t", ","):
+            with self.subTest(sep=sep):
+                source = {"x": [sep.join(row) for row in (["01", "-7", "2"], ["02", "8", "3"])]}
+                rules = {"header": 0, "and": [], "compute": {"expr": ["+", 2, "3.5"], "replace": 2}}
+                with patch.object(proof.discovery, "decide", return_value={"filters": {"x": rules}}):
+                    audit = proof.derive("add 3.5 to second field", source, {})
+                    self.assertEqual(audit["keep"]["x"], [1, 2])
+                    self.assertEqual(audit["rows"]["x"], [f"01{sep}-3.5{sep}2", f"02{sep}11.5{sep}3"])
+                    rules["compute"] = {"expr": ["/", 2, 3], "insert": 4, "places": 1}
+                    audit = proof.derive("", source, {})
+                    self.assertEqual(audit["rows"]["x"], [source["x"][0] + sep + "-3.5",
+                                                           source["x"][1] + sep + "2.7"])
+
+    def test_compute_is_bounded_and_never_accepts_code_or_free_text(self):
+        source = {"x": ["id,value", "a,1", "b,4"]}
+        invalid = [{"replace": 2, "expr": expr} for expr in (
+            ["exec", 2, "1"], ["*", 2, "x()"], ["*", 2, "=SUM(1)"], ["*", 2, "1e+800"],
+            ["+", 2, True], ["+", 2, 0], ["*", 2, "99999999999999999999"], ["+", 2, ["*", 2, 2]],
+            ["/", 2, "0"], ["/", 2, "3"], ["+", "1", "2"], "eval(2+2)",
+        )]
+        invalid.extend({"expr": ["-", 2, "1"], **item} for item in (
+            {"replace": True}, {"replace": 3}, {"replace": 1, "places": 10},
+            {"insert": 2, "name": "missing"}, {"insert": 2, "name": "=evil"},
+            {"insert": 2, "name": "id"}, {"replace": 2, "command": "run"},
+            {"insert": 2, "name": "cost", "replace": 2},
+        ))
+        for calc in invalid:
+            rules = {"header": 1, "and": [], "compute": calc}
+            with self.subTest(calc=calc), patch.object(proof.discovery, "decide",
+                                                      return_value={"filters": {"x": rules}}):
+                with self.assertRaises(ValueError):
+                    proof.derive("cost =evil id", source, {})
+
+    def test_retry_cannot_drop_failed_input(self):
+        bad = {"header": 0, "and": [], "compute": {"replace": 2, "expr": ["/", 1, "0"]}}
+        with patch.object(proof.discovery, "decide", side_effect=[{"filters": {"x": bad}}, {}]):
+            with self.assertRaisesRegex(ValueError, "Cannot validate"):
+                proof.derive("", {"x": ["1 0", "2 0"]}, {})
+
     def test_reverse_is_frame_order_across_blocks(self):
         rows = [(i - 100, -i, i + 12) for i in range(16387)]
         write_wave(self.src, rows)

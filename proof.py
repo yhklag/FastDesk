@@ -3,7 +3,7 @@
 import csv
 import re
 import wave
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 
 from PIL import Image
@@ -22,8 +22,23 @@ audio 只可用 reverse（整段时间倒放，声道顺序不变）、swap（�
 联合条件用 ["and",条件,条件] 或 ["or",条件,条件]。例如两份原件同尺寸用 ["and",["甲","width","==","乙","width"],["甲","height","==","乙","height"]]。共用条件必须在每个相关文件完整重复。两分支内均须包含共同变换。无法表达的目标省略该文件。"""
 
 
-def fields(line):
+COMPUTE_RULES = """同一数值的上下界用两个并列条件，and 数组例子为 [[["-",2,3],">=",1],[["-",2,3],"<=",4]]。
+只有用户明确要求写入计算结果时才在对应 filters 文件规则中添加 compute。每个平面表格限一列。示例 {"header":1,"and":[],"compute":{"expr":["*",2,3],"insert":4,"name":"total","places":2}}。
+expr 为 [运算符,左操作数,右操作数]，仅 + - * /。整数代表原字段编号，数字字符串代表常量。至少一个原字段。insert 指新列序号，末尾追加用原列数加一，表头 name 必须逐字出自用户目标。覆盖已有列则用 replace 指定原列序号，省略 insert 和 name。仅按明确要求设置 places 小数位数，四舍五入。筛选和排序均按原字段编号，按计算结果排序时用 ["result","desc","number"] 或升序。"""
+
+
+NUMERIC = r"[-+]?\d{1,20}(?:\.\d{1,12})?"
+
+
+def separator(line):
     sep = next((c for c in ("\t", "|", ",") if c in line), None)
+    if not sep and re.fullmatch(NUMERIC + "(?: " + NUMERIC + ")+", line):
+        return " "
+    return sep
+
+
+def fields(line):
+    sep = separator(line)
     if "=" in line and (not sep or line.index("=") < line.index(sep)):
         key, value = line.split("=", 1)
         return [key.strip(), *fields(value)]
@@ -36,7 +51,7 @@ def number(x):
     if re.fullmatch(r"\d{1,2}:[0-5]\d", s):
         h, m = map(int, s.split(":"))
         return Decimal(60 * h + m)
-    if not re.fullmatch(r"[-+]?\d{1,20}(?:\.\d{1,12})?", s):
+    if not re.fullmatch(NUMERIC, s):
         raise ValueError("Expected a bounded number or clock")
     return Decimal(s)
 
@@ -62,6 +77,82 @@ def compare(left, op, value):
     }[op]
 
 
+def computed_value(row, spec):
+    expr = spec["expr"]
+    if not isinstance(expr, list) or len(expr) != 3 or not any(type(x) is int for x in expr[1:]):
+        raise ValueError("Expected arithmetic over source fields")
+    op, left, right = expr
+
+    def operand(x):
+        value = column(row, x) if type(x) is int else x
+        if not isinstance(value, str) or ":" in value:
+            raise ValueError("Expected a numeric field or literal")
+        return number(value)
+
+    a, b = operand(left), operand(right)
+    if op not in ("+", "-", "*", "/") or (op == "/" and not b):
+        raise ValueError("Invalid arithmetic")
+    with localcontext() as context:
+        context.prec = 70
+        value = {"+": a.__add__, "-": a.__sub__, "*": a.__mul__, "/": a.__truediv__}[op](b)
+        if "places" in spec:
+            digits = spec["places"]
+            if type(digits) is not int or not 0 <= digits <= 8:
+                raise ValueError("Invalid decimal places")
+            value = value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+        else:
+            value = value.normalize()
+        if value.adjusted() >= 20 or value.as_tuple().exponent < -12:
+            raise ValueError("Unbounded result or missing precision")
+        return value if value else abs(value)
+
+
+def computed_rows(goal, lines, table, ids, spec):
+    """Copy raw CSV fields unchanged except for the verified fixed-point result."""
+    calc = spec["compute"]
+    header = spec["header"]
+    if (not isinstance(calc, dict) or header not in (0, 1) or not 2 <= len(lines) <= 80
+            or set(spec) - {"header", "and", "sort", "compute"}):
+        raise ValueError("Expected a flat table")
+    insert = "insert" in calc
+    allowed = {"expr", "places", "insert" if insert else "replace"}
+    if insert and header:
+        allowed.add("name")
+        label = calc["name"]
+        if (not isinstance(label, str) or not re.fullmatch(r"[^\W\d][\w.-]{0,31}", label)
+                or label not in goal or label in table[0]):
+            raise ValueError("New header must be a unique label in the goal")
+    pos = calc["insert" if insert else "replace"]
+    width = len(table[0])
+    if set(calc) - allowed or type(pos) is not int or not 1 <= pos <= width + int(insert):
+        raise ValueError("Invalid computed field")
+    sep = separator(lines[0])
+    if not sep or len(table) != len(lines) or (sep == " " and header):
+        raise ValueError("Expected delimited records")
+    delim = re.escape(sep)
+    # Re-serializing a parsed row could change quotes, whitespace or padding.
+    token = re.compile(r'("(?:[^"]|"")*"|[^"' + delim + r']*)' + delim)
+    result = []
+    for i in ids:
+        row, line = table[i - 1], lines[i - 1]
+        parts = token.findall(line + sep)
+        if len(row) != width or len(parts) != width or sep.join(parts) != line:
+            raise ValueError("Ambiguous delimited fields")
+        if i <= header:
+            if insert:
+                parts.insert(pos - 1, label)
+        else:
+            output = format(computed_value(row, calc), "f")
+            if insert:
+                parts.insert(pos - 1, output)
+            else:
+                parts[pos - 1] = output
+        result.append(sep.join(parts))
+    if result == lines or len("\r\n".join(result).encode("utf8")) > 8192:
+        raise ValueError("Unchanged or oversized computed table")
+    return result
+
+
 def evaluate(tables, rules):
     """Only acyclic joins over supplied data. Never evaluate generated expressions."""
     kept = {}
@@ -75,18 +166,27 @@ def evaluate(tables, rules):
         head = spec["header"]
         clauses = spec["and"]
         rows = tables[name]
+        if isinstance(clauses, list):
+            # Some models group both sides of a range in an extra array.
+            clauses = [term for item in clauses for term in (
+                item if isinstance(item, list) and item and all(isinstance(x, list) for x in item) else [item]
+            )]
         if (
             type(head) is not int
             or not 0 <= head < len(rows)
             or not isinstance(clauses, list)
             or len(clauses) > 12
-            or not (clauses or spec.get("sort"))
+            or not (clauses or spec.get("sort") or spec.get("compute"))
         ):
             raise ValueError("Invalid filter")
 
         def check(row, clause):
+            if not isinstance(clause, list) or len(clause) not in (3, 4):
+                raise ValueError("Invalid clause")
             field, op, value, *tail = clause
             if op in ("in", "allin"):
+                if not tail:
+                    raise ValueError("Missing reference field")
                 ids = select(value, seen | {name})
                 keys = {
                     column(tables[value][i - 1], tail[0])
@@ -123,6 +223,8 @@ def evaluate(tables, rules):
                 raise ValueError("Invalid ordering")
 
             def key(i):
+                if by == "result" and kind == "number" and spec.get("compute"):
+                    return computed_value(rows[i - 1], spec["compute"])
                 value = column(rows[i - 1], by)
                 return number(value) if kind == "number" else value
 
@@ -367,16 +469,19 @@ def derive(goal, texts, sizes):
     request = dict(goal=goal, tables=labeled, originals=sizes)
     request["field_names"] = {n: labels for n, labels in keys.items() if labels}
     request["header_hints"] = {n: header_hint(rows, bool(groups[n])) for n, rows in tables.items()}
+    prompt = RULES + ("\n" + COMPUTE_RULES if texts else "") + ("\n" + MEDIA_RULES if sizes else "")
     for attempt in range(2):
         answer = {}
         try:
-            answer = discovery.decide(RULES + ("\n" + MEDIA_RULES if sizes else ""), request, [])
+            answer = discovery.decide(prompt, request, [])
             if not isinstance(answer, dict):
                 raise ValueError("Malformed constraints")
             filters = answer.get("filters", {})
             if not isinstance(filters, dict):
                 raise ValueError("Malformed constraints")
             keep, adjusted = check_records(tables, filters, groups)
+            output = {n: computed_rows(goal, texts[n], tables[n], keep[n], spec)
+                      for n, spec in filters.items() if "compute" in spec}
             images, audio, branches = {}, {}, {}
             for kind, target in (("images", images), ("audio", audio)):
                 rules = answer.get(kind, {})
@@ -394,13 +499,12 @@ def derive(goal, texts, sizes):
                         branches[n] = dict(when=ops["when"], met=met)
                         ops = ops["then"] if met else ops["else"]
                     target[n] = audio_ops(ops, sizes[n]["channels"]) if kind == "audio" else image_ops(ops)
-            if attempt == 0 and (set(tables) - set(keep) or set(sizes) - set(images) - set(audio)):
+            if set(tables) - set(keep) or set(sizes) - set(images) - set(audio):
                 raise ValueError("Missing independent rule for supplied input")
-            if any(groups[n] and n not in keep for n in groups):
-                raise ValueError("Missing grouped record filter")
             return dict(
                 filters=filters,
                 keep=keep,
+                rows=output,
                 headers_adjusted=adjusted,
                 blocks={n: g for n, g in groups.items() if g},
                 images=images,

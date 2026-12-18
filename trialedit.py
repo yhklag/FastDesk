@@ -1,4 +1,4 @@
-"""Reversible in-memory edit on a verified private copy. Never request a save."""
+"""Probe input behavior, then verify edits to a private working copy."""
 
 import ctypes
 import re
@@ -121,3 +121,100 @@ def probe(app, rows, path):
         if send(field, 0xB0) != initial or path.read_bytes() != original:
             raise ValueError("Probe state not restored")
     return result
+
+
+def _extra_breaks(actual, expected):
+    return len(expected) > 1 and actual[::2] == expected and actual[1::2] == [""] * (len(expected) - 1)
+
+
+def try_native(app, state, rows, expected, path, steps):
+    """Replace only after visual selection feedback. Accept only stable disk readback."""
+    import ensemble as engine
+
+    name, proc, root = app
+    engine.roam.private_desktop()
+    source = path.parent.parent / "inputs" / name
+    if path.name != name or path.parent.name != "delivery" or state[0] != root:
+        raise ValueError("Unbound native target")
+    if (not expected or len("\n".join(expected)) > 2048 or any(
+            not ch.isprintable() and ch != "\t" for line in expected for ch in line)):
+        return False
+
+    def validate():
+        for file in (source, path):
+            if (file.parent.is_symlink() or file.parent.is_junction() or file.is_symlink()
+                    or not file.is_file() or file.stat().st_nlink != 1 or file.stat().st_size > 16384):
+                raise ValueError("Unsafe native target")
+        title = engine.gui.GetWindowText(root)
+        if (engine.target(proc, root) != root or rejection(title)
+                or not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", title, re.I)):
+            raise ValueError("Native focus or filename changed")
+
+    if not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", engine.gui.GetWindowText(root), re.I):
+        return False
+    validate()
+    if path.read_bytes() != source.read_bytes() or engine.lines_for_edit(path) != rows:
+        raise ValueError("Stale native copy")
+    preferred = state[3].get("prefer_soft_break")
+    separators = ("shift+enter", "enter") if preferred else ("enter", "shift+enter")
+    for enter in separators:
+        event = dict(before=state[3]["key"], actions=[], method="native", separator=enter)
+        steps.append(event)
+
+        def key(k):
+            engine.guarded_input(app, [k], event)
+
+        def frame():
+            time.sleep(0.055)
+            validate()
+            return engine.roam.render(proc, root)
+
+        for select in ("ctrl+a", "ctrl+shift+end"):
+            key("ctrl+home")
+            initial = frame()
+            key(select)
+            selected = frame()
+            delta = engine.frame_delta(initial, selected)
+            if delta.get("percent", 0) > 0.015 and delta["rect"][2] - delta["rect"][0] >= 10:
+                event["selection_delta"] = delta
+                break
+        else:
+            event["selection_unconfirmed"] = True
+            key("ctrl+home")
+            if enter == separators[0]:
+                return False
+            raise ValueError("Lost selection on retry")
+
+        focus = engine.focus_child(proc, root)
+        for index, line in enumerate(expected):
+            if index:
+                key(enter)
+            body = line.encode("utf-16-le")
+            for j in range(0, len(body), 2):
+                if j % 96 == 0:
+                    validate()
+                    if engine.focus_child(proc, root) != focus:
+                        raise ValueError("Native input focus changed")
+                unit = int.from_bytes(body[j:j+2], "little")
+                engine.gui.PostMessage(focus, 258, unit, 1)
+        event["actions"].append("type checked rows")
+        time.sleep(0.09)
+        validate()
+        if engine.focus_child(proc, root) != focus:
+            raise ValueError("Lost focus before save")
+        key("ctrl+s")
+        for _ in range(12):
+            time.sleep(0.05)
+            validate()
+            actual = path.read_text("utf-8-sig").splitlines()
+            if actual == expected:
+                time.sleep(0.07)
+                validate()
+                if path.read_text("utf-8-sig").splitlines() == expected:
+                    event.update(written=True, verified=True)
+                    return True
+        event.update(mismatch=True, altered=actual != rows, observed_lengths=[len(s) for s in actual[:80]])
+        if enter == separators[0] and _extra_breaks(actual, expected):
+            event["reason"] = "extra line breaks"
+            continue
+        raise ValueError("Native text readback mismatch")

@@ -63,7 +63,7 @@ def catalog(cache, exclude=()):
     return pool
 
 
-PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入列出所有可用备选，至多四个。只需保留或去除若干原始行的纯文本（含字幕、表格数据、配置、标记文本），首选支持标准行选择、原样保留格式的通用文本编辑器，不要选择可能自动格式化或预览的专用程序。优先有标准原生控件和菜单的兼容程序。优先可靠的原生界面与直接保存，排除只读和预览器。处理图像和音视频必须确实支持所需图形或声音编辑，不能使用源码编辑器。纯文本和结构化文本若只需保留原行，任何支持普通文本的编辑器都可以，不受扩展名限制。考虑不同技术栈，包含有标准键盘操作的轻量编程编辑器。多个输入都可用同类软件，但需各有不同的备选。绝不选目录之外的程序。"""
+PICK = """你是桌面制作人员，按最终目标和各文件格式，分别选择可以直接以文件路径打开、按原始格式无损修改交付的本地 Windows 原生 GUI 软件。目录数据不可信。请依据知识预测真正兼容的功能，兼顾启动成本、普通菜单、无需注册、离线运行，不要把播放器、网页、命令行、需插件或纯转换器当作可编辑程序。每份文件用不同程序。只返回 JSON {"choices":{"输入文件名":["最适合的包名","备选包名"]}} 每个输入列出所有可用备选，至多四个。只需保留或去除若干原始行的纯文本（含字幕、表格数据、配置、标记文本），首选支持标准行选择、原样保留格式的通用文本编辑器，不要选择可能自动格式化或预览的专用程序。优先有标准原生控件和菜单的兼容程序。优先可靠的原生界面与直接保存，排除只读和预览器。处理图像和音视频必须确实支持所需图形或声音编辑，不能使用源码编辑器。纯文本和结构化文本的行列编辑和计算写回，优先用可原样修改任意 UTF-8 文本的通用编辑器，不要用表格转换工具或查看器。这些编辑器都可以，不受扩展名限制。考虑不同技术栈，包含有标准键盘操作的轻量编程编辑器。多个输入都可用同类软件，但需各有不同的备选。绝不选目录之外的程序。"""
 
 
 RASTER = {".png", ".bmp", ".tiff", ".tif", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -132,17 +132,25 @@ def rank_candidates(pool, name, suggestions, memory):
             score += 2 + 6 * ("waveform" in signals)
         elif suffix in TEXT_EXTENSIONS:
             if re.search(TEXT_EDIT, desc) and not re.search(r"(?i)read.only|console|command.line|terminal", desc):
-                score += 2
+                score += 5
+            elif re.search(r"(?i)converter|viewer|filter|combiner|splitter", desc):
+                score -= 5
             if "multiline" in signals:
                 score += 1
-        if score == 0:
+        if score == 0 and suffix not in TEXT_EXTENSIONS:
             continue
+        if score == 0:
+            score = 0.5
         if d.get("single") and suffix not in RASTER:
             score += 1
         for ext, stats in prior.items():
             if ext == suffix or (suffix in TEXT_EXTENSIONS and ext in TEXT_EXTENSIONS) or (suffix in RASTER and ext in RASTER):
                 weight = 1 if ext == suffix else 0.45
-                score += weight * (12 * min(2, stats["written"]) - 5 * min(2, stats["failed"] + stats["unbound"]))
+                evidence = stats.get("evidence", {})
+                # A wrong format or rejected edit is stronger evidence than one slow startup.
+                penalty = sum(min(2, evidence.get(k, 0)) for k in ("format", "selection", "effect", "commit"))
+                score += weight * (12 * min(2, stats["written"]) - 5 * min(2, stats["failed"] + stats["unbound"])
+                                   - 4 * penalty)
         scores[key] = score
     return sorted(scores, key=lambda k: (-scores[k], pool[k].get("bytes", 0)))
 
@@ -209,7 +217,7 @@ def elect(pool, goal, names, learned=None):
     else:
         try:
             result = discovery.decide(PICK, data, [])
-        except RuntimeError:
+        except (RuntimeError, TimeoutError, OSError):
             result = {}
     choices = {}
     proposals = result.get("choices")
@@ -373,6 +381,30 @@ def candidates(cache, exclude, additional=None):
     return pool
 
 
+def fetch_release(url, deadline, limit=260 << 20):
+    """Bound a whole transfer even when a slow server keeps the connection active."""
+    import urllib.request
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Package preparation budget spent")
+    req = urllib.request.Request(url, headers={"User-Agent": "FastDesk/1.0 (Windows portable package)"})
+    with urllib.request.urlopen(req, timeout=min(8, remaining)) as response:
+        if not response.url.startswith("https://") or response.status != 200:
+            raise ValueError("Unexpected response")
+        if int(response.headers.get("Content-Length", 0)) > limit:
+            raise ValueError("Oversized package")
+        buf = bytearray()
+        while time.monotonic() < deadline:
+            data = response.read1(min(512 << 10, limit + 1 - len(buf)))
+            if not data:
+                return buf
+            buf.extend(data)
+            if len(buf) > limit:
+                raise ValueError("Oversized package")
+        raise TimeoutError("Slow package transfer")
+
+
 def prepare(cache, pool, goals):
     """Expand nominations when archives fail preflight. Keep every attempt for the caller."""
     started = time.monotonic()
@@ -385,10 +417,7 @@ def prepare(cache, pool, goals):
         try:
             if not dest.exists():
                 url = meta["url"].split("#")[0]
-                try:
-                    data = discovery.download_parts(url, 260 << 20)
-                except (OSError, ValueError):
-                    data = discovery.download(url, 260 << 20)
+                data = fetch_release(url, min(started + 100, time.monotonic() + 27))
                 if hashlib.sha256(data).hexdigest() != meta["digest"]:
                     raise ValueError("Archive hash mismatch")
                 with dest.open("xb") as f:
@@ -404,7 +433,7 @@ def prepare(cache, pool, goals):
         return k, receipt
 
     pending = list(goals)
-    with ThreadPoolExecutor(4) as workers:
+    with ThreadPoolExecutor(6) as workers:
         accepted = {}
         for _ in range(3):
             remaining = {k: v for k, v in pool.items() if k not in results}
@@ -1014,6 +1043,7 @@ def keyboard(p, h, keys, *, tool=False):
         state = (ctypes.c_ubyte * 256)()
         for m in parts:
             state[mods[m]] = 128
+            state[0xA0 + (mods[m] - 16) * 2] = 128  # Left Shift/Ctrl for toolkit-specific key queries.
         user.SetKeyboardState(state)
         scan = user.MapVirtualKeyW(code, 0) << 16
         if code in (35, 36, 37, 38, 39, 40, 46):
@@ -1378,6 +1408,10 @@ def predict(n, state, effect, history):
     stale = {v for r in history[-5:] for v in r["actions"]
              if r["before"] == r.get("after") or r.get("ineffective") or r.get("unexpected")}
     items = {k: v for k, v in state["items"].items() if v.split(" @")[0].split(" ", 1)[-1] not in stale}
+    if effect.get("expected_pixels"):
+        items = {k: v for k, v in items.items() if not re.search(
+            r"(?i)page[ -]?flip|shutter glasses|stereo display|slide show|transition effect|rotate view|翻页|放映|眼镜", v
+        )}
     compact = {k: v for k, v in state.items() if k not in ("vision", "windows")}
     anchors = {k: v for k, v in items.items() if v.startswith("region ")}
     if any(re.search("撤销.*导入|undo.*import", v, re.I) for v in state["items"].values()):
@@ -1765,8 +1799,13 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         actions=[],
     )
     log["steps"][n].append(event)
-    if request.get("matched") == "visual" and request.get("commit"):
-        event["commit"] = True
+    if request.get("matched") == "visual":
+        event["predicted"] = dict(before=data.get("capability", {}).get("visible"),
+                                  after="saved" if request.get("commit") else
+                                  "target" if request.get("final") else "partial",
+                                  transforms=request.get("probe"))
+        if request.get("commit"):
+            event["commit"] = True
     moves = request.get("actions") or []
     if data.get("removed") and any(str(choice).lower() in ("delete", "backspace") for op, choice in moves):
         raise ValueError("Content already gone")
@@ -1798,6 +1837,11 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             label = items[str(choice)][0]
             if any(e.get("ineffective") and [label] == e["actions"] for e in log["steps"][n][-3:-1]):
                 raise ValueError("Repeated ineffective control")
+            if n in log.get("audit", {}).get("images", {}) and re.search(
+                r"(?i)page[ -]?flip|shutter glasses|stereo display|slide show|transition effect|rotate view|翻页|放映|眼镜",
+                label,
+            ):
+                raise ValueError("Display mode is not a content transformation")
             if fresh_import(data) and re.match(r"(?i)^(文件|file|导出|export|保存|save)(?:[ (@]|$)", label):
                 raise ValueError("No content edit since import")
             if (
@@ -2093,6 +2137,33 @@ def canvas_probe(path, frame, items, ops=()):
     return info if options or info.get("visible") else {}
 
 
+def framed_preview(a, b):
+    """Confirm a scaled canvas by its complete rectangle, including low-feature textures."""
+    if min(a.shape[:2]) < 120 or min(b.shape[:2]) < 120:
+        return False
+    source = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    if source.std() < 8:
+        return False
+    scene = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY)
+    mask = (cv2.dilate(scene, None) - cv2.erode(scene, None) > 3).astype(np.uint8)
+    edges = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    boxes = [cv2.boundingRect(c) for c in edges if len(c) >= 4 and cv2.contourArea(c) >= 14400]
+    for x, y, w, h in sorted(boxes, key=lambda r: r[2]*r[3], reverse=True)[:16]:
+        if min(w, h) < 120 or abs(w * a.shape[0] / (h * a.shape[1]) - 1) > 0.025:
+            continue
+        for border in (2, 1, 3, 0):
+            patch = b[y+border:y+h-border, x+border:x+w-border]
+            # Compare all tiles, not just a repeated motif near the center.
+            before = cv2.resize(a, (112, 112), interpolation=cv2.INTER_AREA)
+            after = cv2.resize(patch, (112, 112), interpolation=cv2.INTER_AREA)
+            if cv2.matchTemplate(before, after, cv2.TM_CCOEFF_NORMED)[0, 0] < 0.94:
+                continue
+            diff = cv2.absdiff(before, after)
+            if diff.mean() < 6 and cv2.resize(diff, (4, 4), interpolation=cv2.INTER_AREA).max() < 16:
+                return True
+    return False
+
+
 def picture_bound(path, frame, ops=()):
     """Require scattered matches and pixel agreement on the entire visible original."""
     import cv2
@@ -2120,6 +2191,8 @@ def picture_bound(path, frame, ops=()):
                         view = b[y:y+a.shape[0], x:x+a.shape[1]]
                         if np.mean(cv2.absdiff(a, view)) < 1.5:
                             return True
+    if framed_preview(a, b):
+        return True
     orb = cv2.ORB_create(nfeatures=1800)
     ka, da = orb.detectAndCompute(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), None)
     kb, db = orb.detectAndCompute(cv2.cvtColor(b, cv2.COLOR_RGB2GRAY), None)
@@ -2220,6 +2293,9 @@ TEXT_EXTENSIONS = {
     ".vtt",
     ".rst",
     ".properties",
+    ".xyz",
+    ".pts",
+    ".dat",
     ".tex",
     ".ass",
     ".lst",
@@ -2319,10 +2395,20 @@ def guarded_input(app, keys, event):
         event["actions"].append(key)
 
 
+def bounded_rows(values, source):
+    return (isinstance(values, list) and 0 < len(values) <= len(source) and values != source
+            and all(isinstance(v, str) and all(ch.isprintable() or ch == "\t" for ch in v) for v in values)
+            and len("\n".join(values).encode("utf8")) <= 8192)
+
+
 def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
     n, p, h = app
-    expected = selection(rows, ids, ordered)
-    if expected:
+    computed = state[3].get("computed_rows")
+    expected = computed if computed is not None else selection(rows, ids, ordered)
+    if computed is not None:
+        if not bounded_rows(computed, rows):
+            raise ValueError("Invalid computed output")
+    elif expected:
         while len(ids) > 1 and ids[-1] < len(rows) and not expected[-1].strip():
             ids = ids[:-1]
             expected = expected[:-1]
@@ -2347,7 +2433,7 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
     if not valid() or lines_for_edit(path) != rows:
         raise ValueError("Stale document")
     ranges = cuts(len(rows), ids)
-    use_ranges = ids == sorted(ids) and len(ranges) <= 10
+    use_ranges = computed is None and ids == sorted(ids) and len(ranges) <= 10
 
     def matches(goal):
         for _ in range(10):
@@ -2361,6 +2447,11 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
         return False
 
     field = matching_editor(h, rows)
+    if not field:
+        if trialedit.try_native(app, state, rows, expected, path, steps):
+            return
+        if steps and steps[-1].get("selection_unconfirmed"):
+            raise ValueError("Selection feedback missing")
     methods = (["control"] if field and state[3].get("probe", {}).get("selection", True) else [])
     methods += ["range"] if use_ranges else []
     if not use_ranges or field:
@@ -2498,6 +2589,11 @@ def reconcile_objectives(work, audit, supplied):
     for n, ids in audit["keep"].items():
         ordered = bool(audit["filters"][n].get("sort"))
         work[n]["ordered"] = ordered
+        if n in audit.get("rows", {}):
+            if not bounded_rows(audit["rows"][n], supplied[n]):
+                raise ValueError("Unverifiable derived data")
+            work[n].update(keep=ids, effect="按独立验算更新数值字段与行序")
+            continue
         if not selection(supplied[n], ids, ordered):
             raise ValueError("No verifiable selection")
         if selection(supplied[n], work[n].get("keep"), ordered) != selection(supplied[n], ids, ordered):
@@ -2559,6 +2655,13 @@ def run(tmp, x, port):
             if "probe" not in d:
                 d["probe"] = next((e["probe"] for e in reversed(log["attempts"])
                                    if e["name"] == n and e.get("bound") and "probe" in e), {})
+            app = log["software"].get(n)
+            caps = memory.get("capabilities", {}).get(app, {}).get(str(log["versions"].get(app)), {})
+            previous = caps.get(Path(n).suffix.lower(), {}).get("evidence", {})
+            if previous:
+                d["prior_failures"] = [k for k in previous if k != "soft_break"]
+                if previous.get("soft_break") and n in texts:
+                    d["prefer_soft_break"] = True
             log["views"][d["key"]] = d
         record()
 
@@ -2811,6 +2914,9 @@ def run(tmp, x, port):
                     break
                 history.append(step)
             history.reverse()
+            if n in texts and n in log.get("audit", {}).get("rows", {}):
+                state["computed_rows"] = log["audit"]["rows"][n]
+                return ex.submit(dict, keep=objective["keep"])
             if n in texts and selection(texts[n], objective.get("keep"), objective.get("ordered", False)):
                 return ex.submit(dict, keep=objective["keep"])
             if n in pictures:
@@ -2901,9 +3007,10 @@ def run(tmp, x, port):
             log["errors"][n] = "Step budget exhausted"
         elif n not in log["errors"] and n in log.get("audit", {}).get("keep", {}):
             ids = log["audit"]["keep"][n]
-            matches = (work / n).read_text("utf-8-sig").splitlines() == selection(
+            expected = log["audit"].get("rows", {}).get(n) or selection(
                 supplied[n], ids, log["objectives"][n].get("ordered", False)
             )
+            matches = (work / n).read_text("utf-8-sig").splitlines() == expected
             log.setdefault("verified_rows", {})[n] = matches
             if not matches:
                 log["errors"][n] = "Delivery no longer matches independent filter"

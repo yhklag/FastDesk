@@ -430,7 +430,9 @@ def check_copies(out, trace, names, original):
                 and digest(after) != original[n] and any(e.get("written") for e in trace["steps"][n])):
             if n in audit.get("keep", {}):
                 rows = ensemble.lines_for_edit(before)
-                expected = ensemble.selection(rows, audit["keep"][n], bool(audit["filters"][n].get("sort")))
+                expected = audit.get("rows", {}).get(n) or ensemble.selection(
+                    rows, audit["keep"][n], bool(audit["filters"][n].get("sort"))
+                )
                 ok = after.stat().st_size <= 16384 and after.read_text("utf-8-sig").splitlines() == expected
             elif n in audit.get("images", {}):
                 ok = ensemble.proof.image_matches(before, after, audit["images"][n])
