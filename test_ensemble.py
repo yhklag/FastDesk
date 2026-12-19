@@ -12,6 +12,39 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_local_overlay_not_masked_by_distant_cursor(self):
+        first = Image.new("RGB", (800, 480), "black")
+        panel = first.copy()
+        panel.paste("#303030", (80, 31, 320, 382))
+        panel.paste("white", (766, 433, 769, 437))
+        regions = ensemble.changed_panels(first, panel)
+        self.assertEqual(len(regions), 1)
+        self.assertLess(regions[0][2], 400)
+        self.assertFalse(ensemble.changed_panels(first, first))
+
+    def test_menu_does_not_reset_verified_orientation(self):
+        frame = Image.new("RGB", (640, 480), "black")
+        overlay = frame.copy()
+        overlay.paste("white", (90, 50, 190, 140))
+        labels = {"0": "Flip Canvas Horizontal", "1": "90° Clockwise"}
+        original = dict(view="editor", capability=dict(visible="partial", matched=1))
+        popup = dict(key="menu", view="editor", capability=dict(controls=labels),
+                     items={k: "ocr " + label + " @110,70" for k, label in labels.items()})
+        items = {k: (label, 110, 70, "ocr", None) for k, label in labels.items()}
+        self.assertIsNone(ensemble.visual_step(popup, ["mirror", "cw"], []))
+        ensemble.observe_change((1, frame, {}, original), (1, overlay, items, popup), dict(actions=["open"]))
+        self.assertTrue(popup["capability"]["occluded"])
+        step = ensemble.visual_step(popup, ["mirror", "cw"], [])
+        self.assertEqual(step["actions"], [["click", "1"]])
+        self.assertTrue(step["final"])
+
+    def test_unconfirmed_save_uses_only_unique_file_menu(self):
+        state = dict(view="editor", capability=dict(controls={}, visible="target"), items={"7": "ocr File @10,6"})
+        history = [dict(actions=["ctrl+s"], ineffective=True)]
+        self.assertEqual(ensemble.visual_step(state, ["mirror"], history)["actions"], [["click", "7"]])
+        state["items"]["8"] = "ocr File @20,9"
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], history))
+
     def test_texture_preview_uses_entire_canvas(self):
         import numpy as np
 

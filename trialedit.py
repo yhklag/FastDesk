@@ -26,6 +26,17 @@ def rejection(title):
         return "error"
 
 
+def selection_restored(changes, residual):
+    if changes.get("percent", 0) <= 0.015 or residual.get("window_changed"):
+        return False
+    if residual.get("percent", 0) < changes["percent"] * 0.25:
+        return True
+    # A navigation tree or clock may refresh outside the selected text.
+    x0, y0, x1, y1 = changes["rect"]
+    u0, v0, u1, v1 = residual["rect"]
+    return u1 < x0 or u0 > x1 or v1 < y0 or v0 > y1
+
+
 def selection_signal(app, path):
     """Look for reversible selection feedback. This alone never proves write access."""
     import ensemble as engine
@@ -52,9 +63,7 @@ def selection_signal(app, path):
         raise ValueError("Unexpected disk change during selection")
     changes = engine.frame_delta(before, selected)
     residual = engine.frame_delta(before, final)
-    return dict(selection_delta=changes, residual=residual, selection_feedback=bool(
-        changes.get("percent", 0) > 0.015 and not residual.get("window_changed")
-        and residual.get("percent", 0) < changes["percent"] * 0.25))
+    return dict(selection_delta=changes, residual=residual, selection_feedback=selection_restored(changes, residual))
 
 
 def probe(app, rows, path):
@@ -131,6 +140,58 @@ def _missing_breaks(actual, expected):
     return 0 < len(actual) < len(expected) and "".join(actual) == "".join(expected)
 
 
+def type_keys(app, focus, body, verify):
+    """Use the target layout's text keys only. Never synthesize Ctrl/Alt or system input."""
+    import ensemble as engine
+    import win32api
+    import win32process
+
+    _, p, root = app
+    engine.roam.private_desktop()
+    tid, pid = win32process.GetWindowThreadProcessId(focus)
+    if pid != p.pid or focus == root:
+        raise ValueError("Unknown input control")
+    user = ctypes.windll.user32
+    layout = ctypes.c_void_p(user.GetKeyboardLayout(tid))
+    keys = []
+    allowed = {32, *range(48, 58), *range(65, 91), *range(186, 193), *range(219, 224)}
+    for ch in body:
+        code = 13 if ch == "\n" else user.VkKeyScanExW(ord(ch), layout)
+        if ch != "\n" and (not ch.isascii() or not ch.isprintable() or not 0 <= code < 512
+                or (code & 255) not in allowed):
+            raise ValueError("Unsupported text key")
+        keys.append(code)
+    me = win32api.GetCurrentThreadId()
+    if not user.AttachThreadInput(me, tid, True):
+        raise ValueError("Cannot attach input")
+    old = (ctypes.c_ubyte * 256)()
+    try:
+        user.GetKeyboardState(old)
+        previous = None
+        for i, code in enumerate(keys):
+            shift = code >> 8
+            if previous != shift or i % 28 == 0:
+                if previous is not None:
+                    time.sleep(0.022)
+                verify()
+                if engine.focus_child(p, root) != focus:
+                    raise ValueError("Changed keyboard focus")
+                state = (ctypes.c_ubyte * 256)()
+                state[16] = state[160] = 128 if shift else 0
+                if not user.SetKeyboardState(state):
+                    raise ValueError("Keyboard state rejected")
+                previous = shift
+            vk = code & 255
+            bits = (user.MapVirtualKeyW(vk, 0) << 16) | 1
+            engine.gui.PostMessage(focus, 256, vk, bits)
+            engine.gui.PostMessage(focus, 257, vk, ctypes.c_int(bits | 0xC0000000).value)
+            time.sleep(0.041 if vk == 13 else 0.008)
+        time.sleep(0.09)
+    finally:
+        user.SetKeyboardState(old)
+        user.AttachThreadInput(me, tid, False)
+
+
 def try_native(app, state, rows, expected, path, steps):
     """Replace only after visual selection feedback. Accept only stable disk readback."""
     import ensemble as engine
@@ -150,6 +211,8 @@ def try_native(app, state, rows, expected, path, steps):
                     or not file.is_file() or file.stat().st_nlink != 1 or file.stat().st_size > 16384):
                 raise ValueError("Unsafe native target")
         title = engine.gui.GetWindowText(root)
+        if state[3].get("layout_keys") and not engine.bound_copy(title, path):
+            raise ValueError("Native path binding lost")
         if (engine.target(proc, root) != root or rejection(title)
                 or not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", title, re.I)):
             raise ValueError("Native focus or filename changed")
@@ -199,7 +262,11 @@ def try_native(app, state, rows, expected, path, steps):
             raise ValueError("Lost selection on retry")
 
         focus = engine.focus_child(proc, root)
-        for index, line in enumerate(expected):
+        use_keys = state[3].get("layout_keys") and all(s.isascii() and "\t" not in s for s in expected)
+        if use_keys:
+            event.update(strategy="keyboard layout", layout_keys=True)
+            type_keys(app, focus, "\n".join(expected), validate)
+        for index, line in enumerate(() if use_keys else expected):
             if index:
                 time.sleep(0.09 if slower else 0.012)
                 key(enter)
@@ -218,6 +285,11 @@ def try_native(app, state, rows, expected, path, steps):
         validate()
         if engine.focus_child(proc, root) != focus:
             raise ValueError("Lost focus before save")
+        event["buffer_delta"] = engine.frame_delta(selected, frame())
+        if not event["buffer_delta"].get("percent"):
+            raise ValueError("No visible buffer response")
+        if engine.focus_child(proc, root) != focus:
+            raise ValueError("Changed focus after buffer check")
         key("ctrl+s")
         for _ in range(12):
             time.sleep(0.05)
@@ -227,9 +299,11 @@ def try_native(app, state, rows, expected, path, steps):
                 time.sleep(0.07)
                 validate()
                 if path.read_text("utf-8-sig").splitlines() == expected:
-                    event.update(written=True, verified=True)
+                    event.update(written=True, verified=True, stable_reads=2)
                     return True
         event.update(mismatch=True, altered=actual != rows, observed_lengths=[len(s) for s in actual[:80]])
+        if use_keys:
+            raise ValueError("Keyboard input readback mismatch")
         if turn == 0 and _missing_breaks(actual, expected):
             event["reason"] = "missing line breaks"
             slower = True

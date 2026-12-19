@@ -9,8 +9,12 @@ from pathlib import Path
 from threading import Lock
 
 import numpy as np
+import psutil
 import win32api
 import win32gui as gui
+import win32job
+import win32process
+import win32service
 
 import discovery
 import horizon
@@ -68,11 +72,39 @@ def active(proc, h):
         raise ValueError("stale window")
 
 
+def _embedded_owner(proc, child, owner):
+    """Only accept a renderer descended from this app inside our private worker job."""
+    roam.private_desktop()
+    try:
+        tid, pid = win32process.GetWindowThreadProcessId(child)
+        if pid != owner:
+            raise ValueError("Stale child PID")
+        here = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
+        there = win32service.GetThreadDesktop(tid)
+        name = win32service.GetUserObjectInformation
+        if name(here, 2) != name(there, 2):
+            raise ValueError("Foreign child desktop")
+        members = win32job.QueryInformationJobObject(None, win32job.JobObjectBasicProcessIdList)
+        if proc.pid not in members or pid not in members:
+            raise ValueError("Foreign child job")
+        renderer = psutil.Process(pid)
+        for _ in range(16):
+            renderer = renderer.parent()
+            if renderer is None or renderer.pid not in members:
+                break
+            if renderer.pid == proc.pid:
+                return
+        raise ValueError("Foreign child lineage")
+    except (win32api.error, psutil.Error) as exc:
+        raise ValueError("Unverified child ownership") from exc
+
+
 def tap(proc, h, row):
     active(proc, h)
     x, y = seek.center(h, row)
     screen = gui.ClientToScreen(h, (x, y))
     c = h
+    path = []
     for _ in range(16):
         px = gui.ScreenToClient(c, screen)
         w, b = gui.GetClientRect(c)[2:]
@@ -80,12 +112,21 @@ def tap(proc, h, row):
             raise ValueError("Outside client")
         nxt = gui.ChildWindowFromPointEx(c, px, 7)
         if nxt == c:
+            if path:
+                active(proc, h)
+                for parent, child, owner in path:
+                    if gui.GetParent(child) != parent or roam.pid(child) != owner:
+                        raise ValueError("Stale child binding")
             v = win32api.MAKELONG(*px)
             for msg, arg in [(512, 0), (513, 1), (514, 0)]:
                 gui.PostMessage(c, msg, arg, v)
             return
-        if not nxt or roam.pid(nxt) != proc.pid:
-            raise ValueError("Stale child")
+        if not nxt or gui.GetParent(nxt) != c or gui.GetAncestor(nxt, 2) != h:
+            raise ValueError("Stale child tree")
+        owner = roam.pid(nxt)
+        if owner != proc.pid:
+            _embedded_owner(proc, nxt, owner)
+        path.append((c, nxt, owner))
         c = nxt
     raise ValueError("Deep surface")
 

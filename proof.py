@@ -24,6 +24,8 @@ audio 只可用 reverse（整段时间倒放，声道顺序不变）、swap（�
 
 COMPUTE_RULES = """同一数值的上下界用两个并列条件，and 数组例子为 [[["-",2,3],">=",1],[["-",2,3],"<=",4]]。
 只有用户明确要求写入计算结果时才在对应 filters 文件规则中添加 compute。每个平面表格限一列。示例 {"header":1,"and":[],"compute":{"expr":["*",2,3],"insert":4,"name":"total","places":2}}。
+按计算值筛选时用 ["result",">=",5]，按未舍入的值比较。表头行不参与计算，无表头的数值矩阵要从首行算起。逐行改写整列也需要该文件规则，and 可为空。
+关联的两份文件都必须有 filters 条目。多行条目的关联按 field_names 中的位置编号，不能用物理行号。示例：本条目第2个字段须属于清单首列已选值时，写 {"header":0,"and":[[2,"in","清单",1]]}。
 expr 为 [运算符,左操作数,右操作数]，仅 + - * /。整数代表原字段编号，数字字符串代表常量。至少一个原字段。insert 指新列序号，末尾追加用原列数加一，表头 name 必须逐字出自用户目标。覆盖已有列则用 replace 指定原列序号，省略 insert 和 name。仅按明确要求设置 places 小数位数，四舍五入。筛选和排序均按原字段编号，按计算结果排序时用 ["result","desc","number"] 或升序。"""
 
 
@@ -77,8 +79,7 @@ def compare(left, op, value):
     }[op]
 
 
-def computed_value(row, spec):
-    expr = spec["expr"]
+def arithmetic(row, expr):
     if not isinstance(expr, list) or len(expr) != 3 or not any(type(x) is int for x in expr[1:]):
         raise ValueError("Expected arithmetic over source fields")
     op, left, right = expr
@@ -94,7 +95,13 @@ def computed_value(row, spec):
         raise ValueError("Invalid arithmetic")
     with localcontext() as context:
         context.prec = 70
-        value = {"+": a.__add__, "-": a.__sub__, "*": a.__mul__, "/": a.__truediv__}[op](b)
+        return {"+": a.__add__, "-": a.__sub__, "*": a.__mul__, "/": a.__truediv__}[op](b)
+
+
+def computed_value(row, spec):
+    value = arithmetic(row, spec["expr"])
+    with localcontext() as context:
+        context.prec = 70
         if "places" in spec:
             digits = spec["places"]
             if type(digits) is not int or not 0 <= digits <= 8:
@@ -198,7 +205,9 @@ def evaluate(tables, rules):
                 return bool(text) and all(v and v in keys for v in parts)
             if tail or op not in ("==", "!=", ">", "<", ">=", "<="):
                 raise ValueError("Invalid operator")
-            if isinstance(field, list):
+            if field == "result" and spec.get("compute"):
+                left = arithmetic(row, spec["compute"]["expr"])
+            elif isinstance(field, list):
                 symbol, a, b = field
                 x, y = number(column(row, a)), number(column(row, b))
                 left = {
@@ -430,6 +439,9 @@ def header_hint(rows, grouped=False):
     if grouped and all(r[0] for r in rows[1:]):
         # Repeated keys are already field labels. An empty leading key declares a header.
         return int(not rows[0][0])
+    if (len(rows) >= 2 and len(rows[0]) >= 2
+            and all(len(r) == len(rows[0]) and all(re.fullmatch(NUMERIC, v) for v in r) for r in rows)):
+        return 0
     if len(rows) < 4 or len({len(r) for r in rows[1:]}) != 1:
         return None
     if len(rows[0]) < len(rows[1]) and len(rows[0]) == 1:
@@ -448,6 +460,27 @@ def header_hint(rows, grouped=False):
                 signatures += 1
     if signatures >= 2:
         return 0
+
+
+def resolve_joins(tables, filters, labels):
+    """Bind named joins only to unique declared columns, never to data values."""
+    def index(name, ref):
+        if type(ref) is int:
+            return ref
+        names = labels[name]
+        if not names and filters[name]["header"] == 1 and header_hint(tables[name]) != 0:
+            names = tables[name][0]
+        if not isinstance(ref, str) or not ref or names.count(ref) != 1:
+            raise ValueError("Ambiguous join field, use a 1-based source column")
+        return names.index(ref) + 1
+
+    for name, spec in filters.items():
+        if not isinstance(spec, dict) or not isinstance(spec.get("and"), list):
+            raise ValueError("Each filter requires an and array")
+        for term in spec["and"]:
+            if isinstance(term, list) and len(term) == 4 and term[1] in ("in", "allin"):
+                term[0] = index(name, term[0])
+                term[3] = index(term[2], term[3])
 
 
 def check_records(tables, filters, groups):
@@ -538,6 +571,7 @@ def derive(goal, texts, sizes):
     request["field_names"] = {n: labels for n, labels in keys.items() if labels}
     request["header_hints"] = {n: header_hint(rows, bool(groups[n])) for n, rows in tables.items()}
     prompt = RULES + ("\n" + COMPUTE_RULES if texts else "") + ("\n" + MEDIA_RULES if sizes else "")
+    failures = []
     for attempt in range(2):
         answer = {}
         try:
@@ -547,6 +581,7 @@ def derive(goal, texts, sizes):
             filters = answer.get("filters", {})
             if not isinstance(filters, dict):
                 raise ValueError("Malformed constraints")
+            resolve_joins(tables, filters, keys)
             keep, adjusted = check_records(tables, filters, groups)
             output = {n: computed_rows(goal, texts[n], tables[n], keep[n], spec)
                       for n, spec in filters.items() if "compute" in spec}
@@ -579,12 +614,16 @@ def derive(goal, texts, sizes):
                 audio=audio,
                 branches=branches,
                 retries=attempt,
+                rejected=failures,
             )
         except (KeyError, TypeError, IndexError, ValueError, ArithmeticError) as exc:
+            # Keep diagnostic categories without persisting model text or input values.
+            reason = str(exc) if type(exc) is ValueError and re.fullmatch(r"[A-Za-z0-9 ,.-]{1,80}", str(exc)) else type(exc).__name__
+            failures.append(reason)
             request.update(
                 invalid=type(exc).__name__ + ": " + str(exc)[:80], previous=answer
             )
-    raise ValueError("Cannot validate model constraints")
+    raise ValueError("Cannot validate model constraints: " + failures[-1])
 
 
 def image_matches(source, delivery, ops):

@@ -30,6 +30,14 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_records_verified_routes_only_on_success(self):
+        self.trace["steps"][self.name][0].update(verified=True, plain_text=True)
+        self.trace["steps"][self.name].append(dict(layout_keys=True, verified=False))
+        memory = skillstore.update(self.path, self.trace, self.lesson)
+        self.assertEqual(memory["capabilities"]["artist"]["1.0"][".bmp"]["evidence"], {"plain_text": 1})
+        self.assertEqual(skillstore.load(self.path), memory)
+        self.assertEqual(skillstore.failure_cause("Stale child tree"), "binding")
+
     def test_failure_categories_and_verified_break_only(self):
         self.trace["attempts"].append(dict(id="other", version="2", name=self.name, error="unsupported private data"))
         self.trace["steps"][self.name][0].update(verified=True, separator="shift+enter")

@@ -13,6 +13,14 @@ import trialedit
 
 
 class ImportTests(unittest.TestCase):
+    def test_ignore_only_disjoint_residual_refresh(self):
+        changed = dict(percent=0.31, rect=[368, 67, 1248, 760])
+        outside = dict(percent=0.79, rect=[24, 127, 188, 520])
+        self.assertTrue(trialedit.selection_restored(changed, outside))
+        self.assertFalse(trialedit.selection_restored(changed, dict(outside, rect=[24, 127, 388, 520])))
+        self.assertFalse(trialedit.selection_restored(changed, {"window_changed": True}))
+        self.assertFalse(trialedit.selection_restored({}, outside))
+
     def test_import_requires_scoped_medium_and_file_identity(self):
         for label, ext in (("Add Audio Files...", ".wav"), ("添加图像文件", ".png"), ("Open", ".bmp")):
             self.assertTrue(ensemble.import_offer(label, ext))
@@ -201,6 +209,22 @@ class NativeTests(unittest.TestCase):
 
     def run_native(self):
         return trialedit.try_native(self.app, self.state, self.rows, self.kept, self.path, self.steps)
+
+    def test_selected_but_unresponsive_buffer_does_not_save(self):
+        with patch.object(ensemble, "frame_delta", side_effect=[self.response, {}]):
+            with self.assertRaisesRegex(ValueError, "buffer"):
+                self.run_native()
+        self.assertNotIn("ctrl+s", self.steps[0]["actions"])
+
+    def test_failed_layout_retry_does_not_repeat_or_certify(self):
+        self.state[3]["layout_keys"] = True
+        self.kept = ["abc", "def"]
+        with patch.object(trialedit, "type_keys") as send, patch.object(ensemble, "bound_copy", return_value=True):
+            with self.assertRaisesRegex(ValueError, "readback"):
+                self.run_native()
+        send.assert_called_once()
+        self.assertFalse(self.steps[0].get("written"))
+        self.assertEqual(len(self.steps), 1)
 
     def test_previous_selection_failure_tries_other_shortcut_first(self):
         self.state[3]["alternative_selection"] = True

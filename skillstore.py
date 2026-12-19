@@ -13,8 +13,8 @@ _COUNTS = ("bound", "unbound", "written", "failed", "uncertain")
 
 _CAUSES = {
     "format": r"rejected file|unsupported|read.only",
-    "startup": r"no editor window|already running|archive",
-    "binding": r"binding|unbound|active editor|focus|stale window|another path",
+    "startup": r"no editor window|already running|archive|missing runtime",
+    "binding": r"binding|unbound|active editor|focus|stale window|another path|stale child|foreign child",
     "selection": r"selection|trial edit|buffer",
     "effect": r"canvas|pixels|samples|content transformation",
     "commit": r"readback|mismatch|unexpected text|save|destination",
@@ -52,7 +52,7 @@ def _valid(skills, caps):
                 if set(counts) - {"evidence"} != set(_COUNTS):
                     return False
                 evidence = counts.get("evidence", {})
-                if not isinstance(evidence, dict) or set(evidence) - set(_CAUSES) - {"other", "soft_break"}:
+                if not isinstance(evidence, dict) or set(evidence) - set(_CAUSES) - {"other", "soft_break", "layout_keys", "plain_text"}:
                     return False
                 if any(type(n) is not int or n < 0 for n in [*(counts[k] for k in _COUNTS), *evidence.values()]):
                     return False
@@ -102,6 +102,9 @@ def _record(memory, trace, lesson):
             _count(counts, failure_cause(reason))
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            for method in ("plain_text", "layout_keys"):
+                if any(e.get("written") and e.get("verified") and e.get(method) for e in events[start:]):
+                    _count(counts, method)
             if any(e.get("verified") and e.get("separator") == "shift+enter" for e in events[start:]):
                 _count(counts, "soft_break")
             successful.add(app)

@@ -209,7 +209,7 @@ def retry_evidence(names, learned):
                 for suffix, counts in stats.items():
                     if suffix in family:
                         for cause, count in counts.get("evidence", {}).items():
-                            if cause not in ("other", "soft_break") and count:
+                            if cause not in ("other", "soft_break", "layout_keys", "plain_text") and count:
                                 reasons[cause] = reasons.get(cause, 0) + count
         if reasons:
             result[n] = reasons
@@ -985,6 +985,11 @@ def screen(app, bridge, out, idx, cache):
                 for label, x, y in ocr(im.crop(rect)):
                     if len(label) > 2 and not re.search(r"(?i)^(ctrl|shift|alt)\+", label):
                         add(label, x+left, y+top, "ocr")
+            elif Path(n).suffix.lower() in RASTER | {".wav"}:
+                for rect in changed_panels(previous[1], im):
+                    for label, x, y in ocr(im.crop(rect)):
+                        if len(label) > 1 and not re.search(r"(?i)^(ctrl|shift|alt)\+", label):
+                            add(label, x+rect[0], y+rect[1], "ocr")
     cache["client", n] = (h, im)
     rows_grid = read_grid(im, cache) if not dialog and Path(n).suffix.lower() not in RASTER else []
     for line in rows_grid:
@@ -1005,9 +1010,14 @@ def screen(app, bridge, out, idx, cache):
     ):
         lines = ocr(im.crop((0, 0, min(760, w), min(b, 355))))
         reading = [s for s, _, _ in lines if safe_label(s)][:45]
-        if len(choices) < 12:
+        if len(choices) < 12 or Path(n).suffix.lower() in RASTER:
             for s, x, y in lines:
-                if 30 < y < 85 and len(s) > 2 and s.isalpha() and safe_label(s):
+                if 0 < y < 85 and len(s) > 2 and s.isalpha() and safe_label(s):
+                    if y < 30:
+                        for key, (text, u, v, kind, _) in choices.items():
+                            if (kind == "ocr" and s in text.split() and " " in text
+                                    and abs(x-u) < 6 and abs(y-v) < 6):
+                                choices[key] = (s, x, y, "ocr", None)
                     add(s, x, y, "ocr")
     data = dict(
         reading=reading,
@@ -1278,7 +1288,7 @@ def draft(goal, observed, memory):
         )
     instruction = PLAN
     if any(e.get("source_rows") for e in observed.values()):
-        instruction += " 重要：凡是有source_rows的文件，可通过保留或筛掉原行实现时，在每个对应work项里必须增加字段keep，返回要留下的原始行号数组（整数，从1开始，保留中间空行，去掉多余首尾空行）。不确定或者需要其他编辑才省略。"
+        instruction += " 重要：凡是有source_rows的文件，可通过保留或筛掉原行实现时，在每个对应work项里必须增加字段keep，返回要留下的原始行号数组（整数，从1开始，保留中间空行，去掉多余首尾空行）。需要计算或重写的文件只写简明效果，keep给空数组，勿复述数据。"
     data = discovery.decide(instruction, req, [])
     if re.search("若|如果|否则|根据.*判断|若是|或末段", str(data.get("work", {}))):
         data = discovery.decide(
@@ -1306,7 +1316,7 @@ def draft(goal, observed, memory):
     missing = {
         n: e["source_rows"]
         for n, e in observed.items()
-        if e.get("source_rows") and not work.get(n, {}).get("keep")
+        if e.get("source_rows") and "keep" not in work.get(n, {})
     }
     if missing:
         answer = discovery.decide(
@@ -1409,9 +1419,12 @@ def visual_step(state, ops, history):
     moves = {}
     save = None
     for key, label in info.get("controls", {}).items():
-        if label in blocked or not state["items"].get(key, "").startswith(("command ", "Button ", "MenuItem ")):
+        if label in blocked or not (state["items"].get(key, "").startswith(("command ", "Button ", "MenuItem "))
+                                    or key in info.get("menu_items", [])):
             continue
         leaf = label.split(" > ")[-1].casefold().strip()
+        leaf = re.sub(r"^(flip|mirror) canvas ", r"\1 ", leaf)
+        leaf = re.sub(r"^90°? (counter )?clockwise$", lambda m: "ccw" if m[1] else "cw", leaf)
         if leaf in ("save", "save (original folder)", "保存"):
             save = key
         elif re.fullmatch(r"(?:rotate )?(?:left \(counter-clockwise\)|ccw|counter-?clockwise|left)|向左旋转|逆时针旋转90°?", leaf):
@@ -1420,15 +1433,23 @@ def visual_step(state, ops, history):
             moves["cw"] = key
         elif re.fullmatch(r"rotate (?:by )?180°?|旋转180°?", leaf):
             moves["half"] = key
-        elif re.fullmatch(r"(?:flip|mirror) horizontally?|horizontal flip|flip horizontal|左右翻转|水平翻转", leaf):
+        elif re.fullmatch(r"(?:flip|mirror) horizontal(?:ly)?|horizontal flip|flip horizontal|左右翻转|水平翻转", leaf):
             moves["mirror"] = key
-        elif re.fullmatch(r"(?:flip|mirror) vertically?|vertical flip|flip vertical|上下翻转|垂直翻转", leaf):
+        elif re.fullmatch(r"(?:flip|mirror) vertical(?:ly)?|vertical flip|flip vertical|上下翻转|垂直翻转", leaf):
             moves["flip"] = key
         elif re.fullmatch(r"(?:convert to )?gr[ae]y ?scale|转为灰度", leaf):
             moves["gray"] = key
     if info["visible"] == "target":
         if save and not any(e.get("commit") for e in history):
             return dict(actions=[["click", save]], expect="Save verified preview", commit=True)
+        # An unchanged delivery after a shortcut is negative evidence, even when the preview is right.
+        for key, item in state["items"].items():
+            if re.fullmatch(r"(?i)ocr (save|保存) @\d+,\d+", item) and not any(e.get("commit") for e in history):
+                return dict(actions=[["click", key]], expect="Save verified preview", commit=True)
+        if history and not any("File" in e.get("actions", []) for e in history[-1:]):
+            keys = [k for k, v in state["items"].items() if re.fullmatch(r"(?i)(ocr|MenuItem) (file|文件) @\d+,\d+", v)]
+            if len(keys) == 1:
+                return dict(actions=[["click", keys[0]]], expect="Find in-place save", strategy="inspect save menu")
         return
 
     def orientation(seq):
@@ -1443,7 +1464,9 @@ def visual_step(state, ops, history):
     paths = [[]]
     visited = {orientation(current)}
     for path in paths:
-        for op in moves:
+        # Break shortest-path ties in favour of observable intermediate states.
+        index = len(current) + len(path)
+        for op in sorted(moves, key=lambda o: index >= len(ops) or o != ops[index]):
             seq = path + [op]
             result = orientation(current + seq)
             if result in visited:
@@ -1468,6 +1491,17 @@ def observe_change(before, after, event):
             and not event.get("preview_verified")):
         event["ineffective"] = True
     after[3]["transition"] = evidence
+    # A menu can locally occlude an already verified canvas. Carry that evidence for navigation only.
+    info = after[3].get("capability")
+    prior = before[3].get("capability", {})
+    if info and before[0] == after[0] and after[3].get("view") == "editor" and 0 < delta.get("percent", 0) < 10:
+        local = [k for k, v in after[2].items() if v[3] == "ocr" and v[0] in new - old]
+        menu = [k for k in local if re.search(r"(?i)clockwise|flip|mirror|rotate|旋转|翻转", after[2][k][0])]
+        if len(menu) >= 2 or any("rotation" in after[2][k][0].casefold() for k in local):
+            info["menu_items"] = menu
+            if not info.get("visible") and prior.get("visible") in ("partial", "source") and not event.get("predicted"):
+                info.update({k: prior[k] for k in ("visible", "observed", "matched") if k in prior})
+                info["occluded"] = True
 
 
 def predict(n, state, effect, history):
@@ -1555,7 +1589,8 @@ def predict(n, state, effect, history):
             "以独立验算的结果为目标。不能因为标题相符就推定已完成。"
         )
         if capability.get("visible") == "target":
-            compact["items"] = {k: v for k, v in items.items() if re.search("(?i)save|保存", v)}
+            compact["items"] = {k: v for k, v in items.items() if re.search(r"(?i)save|保存|\bfile\b|文件", v)}
+            query["disk"] = "磁盘副本尚无合格变化。不重复无效快捷键。查找可见的文件菜单和原地保存命令，不能猜测另存的路径。"
     if state.get("entries"):
         compact["items"] = {k: v for k, v in items.items() if v.startswith(("item ", "ocr "))}
         query["context"] = (
@@ -1795,6 +1830,23 @@ def row_motion(before, after, cell):
     return "unknown"
 
 
+def changed_panels(before, after):
+    """Locate local overlays even when cursor or status changes span the whole frame."""
+    if before.size != after.size:
+        return []
+    a, b = (np.asarray(im.convert("L")) for im in (before, after))
+    mask = (cv2.absdiff(a, b) > 9).astype(np.uint8)
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((16, 23), np.uint8))
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    w, h = after.size
+    regions = []
+    for x, y, width, height, area in boxes[1:]:
+        if 74 < width < w * 0.56 and 42 < height < h * 0.94 and area > 2800:
+            regions.append((max(0, int(x)-8), max(0, int(y)-8),
+                            min(w, int(x+width)+9), min(h, int(y+height)+9)))
+    return sorted(regions, key=lambda r: -(r[2]-r[0])*(r[3]-r[1]))[:2]
+
+
 def frame_delta(a, b):
     if a.size != b.size:
         return dict(window_changed=True)
@@ -1918,6 +1970,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         actions=[],
     )
     log["steps"][n].append(event)
+    if request.get("strategy"):
+        event["strategy"] = request["strategy"]
     if request.get("matched") == "visual":
         event["predicted"] = dict(before=data.get("capability", {}).get("visible"),
                                   after="saved" if request.get("commit") else
@@ -2247,7 +2301,7 @@ def canvas_probe(path, frame, items, ops=()):
     options = {}
     for key, (label, _, _, kind, _) in items.items():
         if kind in ("command", "MenuItem", "Button", "SplitButton", "ocr", "option") and re.search(
-            r"(?i)rotat|mirror|flip|transpose|invert|gr[ae]y|reverse|swap|channel|orientation|save|旋转|转动|镜像|翻转|倒放|反相|反向|声道|灰度|保存", label
+            r"(?i)rotat|clockwise|mirror|flip|transpose|invert|gr[ae]y|reverse|swap|channel|orientation|save|旋转|转动|镜像|翻转|倒放|反相|反向|声道|灰度|保存", label
         ):
             options[key] = label
     info = {"controls": options}
@@ -2447,9 +2501,39 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
             caption = gui.GetWindowText(h)
             if reason := trialedit.rejection(caption):
                 raise ValueError("Editor rejected file: " + reason)
+            if gui.GetClassName(h) == "#32770" and h not in expanded and gui.IsWindowEnabled(h):
+                expanded.add(h)
+                try:
+                    with lock:
+                        labels = [row["name"] for row in bridge.call(h)["rows"]
+                                  if row["kind"] in ("Text", "Button")]
+                    if any(re.search(r"(?i)must install|download (?:it |the )?now|missing runtime|需要安装|立即下载", s)
+                           for s in labels):
+                        raise ValueError("Missing runtime or download prompt")
+                except RuntimeError:
+                    pass
+            if (not attempted and not media and delivery and delivery.suffix.lower() in TEXT_EXTENSIONS
+                    and n.casefold() not in caption.casefold() and min(gui.GetClientRect(h)[2:]) > 320
+                    and time.monotonic() - started > 0.42 and gui.IsWindowEnabled(h)
+                    and h == target(p, h) and not gui.GetParent(h) and gui.GetClassName(h) != "#32770"
+                    and not re.search("(?i)license|agreement|注册|许可|试用|授权|购买|trial", caption)):
+                attempted = True
+                frame = roam.render(p, h)
+                with lock:
+                    labels = ocr(frame.crop((0, 0, frame.width, min(130, frame.height))))
+                tabs = [(x, y) for label, x, y in labels if label.casefold() == n.casefold()]
+                if len(tabs) == 1 and target(p, h) == h and gui.GetWindowText(h) == caption:
+                    point(p, h, *tabs[0])
+                    time.sleep(0.23)
+                    probe["tab_confirmed"] = bound_copy(gui.GetWindowText(h), delivery)
+                    if probe["tab_confirmed"]:
+                        return h
+                    continue
             if re.search(
                 "入门指南|getting started|tip of the day|welcome|欢迎|首次启动|startup wizard", caption, re.I
             ):
+                if delivery and not media:
+                    continue
                 studio.key(h, 27)
                 time.sleep(0.22)
                 if h in roam.handles(p):
@@ -2708,6 +2792,7 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
             if not applied:
                 event["unchanged"] = True
                 continue
+            event["buffer_verified"] = True
         elif method == "range":
             for lo, hi in ranges:
                 keys = ["ctrl+home"] + ["down"] * lo + ["home"]
@@ -2756,7 +2841,10 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
                 event["actions"].append("invoke save")
                 saved = matches(expected)
         if saved:
-            event.update(written=True, verified=True)
+            time.sleep(0.07)
+            if not valid() or path.stat().st_size > 16384 or path.read_text("utf-8-sig").splitlines() != expected:
+                raise ValueError("Unstable save readback")
+            event.update(written=True, verified=True, stable_reads=2)
             return
         event["mismatch"] = True
         if valid() and target(p, h) == h:
@@ -2777,6 +2865,64 @@ def text_commit(app, state, rows, ids, path, steps, ordered=False, bridge=None):
         if not event["restored"]:
             break
     raise ValueError("Unexpected text after edit")
+
+
+def plain_retry(cache, tmp, meta, editor, app, rows, expected, path, steps, bridge):
+    """Reopen a byte-identical disposable copy as text. Only promote a verified GUI save."""
+    import tempfile
+
+    roam.private_desktop()
+    n, process, h = app
+    source = path.parent.parent / "inputs" / n
+    if (path.name != n or path.parent.name != "delivery" or path.suffix.lower() not in TEXT_EXTENSIONS
+            or not bounded_rows(expected, rows) or target(process, h) != h or roam.pid(h) != process.pid):
+        raise ValueError("Unbound text retry")
+
+    def regular(file):
+        return (file.is_file() and not file.is_symlink() and not file.parent.is_symlink()
+                and not file.parent.is_junction() and file.stat().st_nlink == 1 and file.stat().st_size <= 16384)
+
+    if not regular(path) or not regular(source) or lines_for_edit(source) != rows or source.read_bytes() != path.read_bytes():
+        raise ValueError("Changed text source")
+    original = path.read_bytes()
+    process.terminate()
+    process.wait(timeout=3)
+    alias = n + ".txt"
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as scratch:
+        root = Path(scratch)
+        for part in ("inputs", "delivery"):
+            (root / part).mkdir()
+            shutil.copyfile(source, root / part / alias)
+        copy = root / "delivery" / alias
+        scope = tmp / root.name
+        scope.mkdir()
+        p, _ = start(cache, scope, copy.parent, meta, editor, alias)
+        try:
+            window = load_window(p, alias, bridge, delivery=copy)
+            retry = alias, p, window
+            title = gui.GetWindowText(window)
+            if re.search(r"[A-Za-z]:[\\/]|\\\\", title) and not bound_copy(title, copy):
+                raise ValueError("Unbound temporary editor")
+            probe = trialedit.probe(retry, rows, copy)
+            if probe.get("trial") != "verified" or not matching_editor(window, rows):
+                raise ValueError("Temporary buffer not verified")
+            state = (window, None, None, dict(key="reopen", probe=probe, computed_rows=expected))
+            text_commit(retry, state, rows, [1], copy, steps, bridge=bridge)
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=3)
+        event = steps[-1]
+        event.update(written=False, strategy="verified plain text", plain_text=True, probe=probe)
+        if (not event.get("buffer_verified") or not event.get("verified") or not regular(copy)
+                or not regular(source) or not regular(path) or path.read_bytes() != original
+                or source.read_bytes() != original or copy.read_text("utf-8-sig").splitlines() != expected):
+            raise ValueError("Unverified staged save")
+        digest = hashlib.sha256(copy.read_bytes()).hexdigest()
+        copy.replace(path)
+        if not regular(path) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError("Changed staged save")
+        event.update(written=True, saved_digest=digest)
 
 
 def focus_child(p, h):
@@ -2825,7 +2971,8 @@ def reconcile_objectives(work, audit, supplied):
         for n, ops in audit.get(kind, {}).items():
             effects = [glossary.get(op, op) for op in ops]
             corrections[n] = dict(proposed=work[n].get("effect"), computed=ops)
-            work[n] = {key: ops, "effect": "依次" + "，".join(effects) + "，保持原格式并原地保存副本"}
+            hint = {k: work[n][k] for k in ("transfer", "skill") if k in work[n] and "skill" in work[n]}
+            work[n] = {**hint, key: ops, "effect": "依次" + "，".join(effects) + "，保持原格式并原地保存副本"}
     return corrections
 
 
@@ -2878,7 +3025,9 @@ def run(tmp, x, port):
             caps = memory.get("capabilities", {}).get(app, {}).get(str(log["versions"].get(app)), {})
             previous = caps.get(Path(n).suffix.lower(), {}).get("evidence", {})
             if previous:
-                d["prior_failures"] = [k for k in previous if k != "soft_break"]
+                d["prior_failures"] = [k for k in previous if k not in ("soft_break", "plain_text", "layout_keys")]
+                d["learned_plain"] = bool(previous.get("plain_text") or previous.get("commit"))
+                d["layout_keys"] = bool(previous.get("layout_keys"))
                 if previous.get("selection") and n in texts:
                     d["alternative_selection"] = True
                 if previous.get("soft_break") and n in texts:
@@ -2926,7 +3075,7 @@ def run(tmp, x, port):
             fmt = Path(n).suffix.lower()
             stats = memory.get("capabilities", {}).get(k, {}).get(str(pool[k]["version"]), {}).get(fmt, {})
             params = {}
-            if fmt in RASTER | {".wav"}:
+            if fmt in RASTER | {".wav"} or n in texts:
                 params = dict(delivery=work / n, probe=item, retry_import=bool(stats.get("evidence", {}).get("binding")))
             try:
                 try:
@@ -2960,6 +3109,8 @@ def run(tmp, x, port):
                             item["probe"] = trialedit.probe(app, texts[n], work / n)
                             if not item["probe"].get("control"):
                                 item["probe"].update(trialedit.selection_signal(app, work / n))
+                                if item.get("tab_confirmed"):
+                                    item["probe"]["confirmed_tab"] = True
                             if item["probe"].get("trial") == "unchanged":
                                 raise ValueError("Trial edit refused")
                         else:
@@ -3159,6 +3310,11 @@ def run(tmp, x, port):
                 raise ValueError("Text document binding lost")
             if n in log.get("audit", {}).get("rows", {}):
                 state["computed_rows"] = log["audit"]["rows"][n]
+            if not state["probe"].get("control"):
+                previous = state.get("prior_failures", [])
+                state["layout_keys"] = bool(bound_copy(title, work / n) and (
+                    state["probe"].get("selection_feedback") or state["probe"].get("confirmed_tab")
+                    or state.get("layout_keys") or "commit" in previous))
 
         def ask(n):
             state = states[n][3]
@@ -3207,6 +3363,17 @@ def run(tmp, x, port):
                         if not req.get("keep"):
                             raise ValueError("No verified range")
                         ready_text(n)
+                        evidence = states[n][3]
+                        if (not evidence["probe"].get("control") and Path(n).suffix.lower() != ".txt"
+                                and not evidence.get("layout_keys")):
+                            expected = evidence.get("computed_rows") or selection(
+                                texts[n], req["keep"], log["objectives"][n].get("ordered", False))
+                            if expected and (evidence.get("learned_plain") or not evidence["probe"].get("selection_feedback")
+                                             or evidence.get("entries")):
+                                timed("reopen text", n, plain_retry, cache, tmp, pool[selected[n]], selected[n],
+                                      apps[n], texts[n], expected, work / n, log["steps"][n], bridge)
+                                save(n, None)
+                                continue
                         timed(
                             "input",
                             n,
@@ -3282,7 +3449,9 @@ def learn(trace):
         evidence[n] = dict(
             effect=trace["objectives"][n]["effect"],
             events=[
-                dict(act=r["actions"], delta=r.get("delta"), written=r.get("written", False))
+                dict(act=r["actions"], delta=r.get("delta"), written=r.get("written", False),
+                     strategy=r.get("strategy"), verified_preview=r.get("preview_verified"),
+                     buffer=r.get("buffer_verified"), disk_reads=r.get("stable_reads"))
                 for r in steps
                 if not any(r.get(k) for k in ("mismatch", "unchanged", "reset_copy", "error"))
             ],

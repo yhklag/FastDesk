@@ -3,12 +3,84 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import relay
 import relaybench
+
+
+class EmbeddedSurfaceTests(unittest.TestCase):
+    def setUp(self):
+        self.proc = Mock(pid=10)
+        self.proc.poll.return_value = None
+        self.gui = self.enterContext(patch.object(relay, "gui"))
+        self.gui.ClientToScreen.return_value = (120, 58)
+        self.gui.ScreenToClient.side_effect = lambda h, _: (20, 8) if h == 1 else (6, 5)
+        self.gui.GetClientRect.return_value = (0, 0, 80, 40)
+        self.gui.ChildWindowFromPointEx.return_value = 2
+        self.gui.GetParent.return_value = 1
+        self.gui.GetAncestor.return_value = 1
+        self.roam = self.enterContext(patch.object(relay, "roam"))
+        self.roam.handles.return_value = [1]
+        self.roam.pid.side_effect = {1: 10, 2: 20}.__getitem__
+        self.enterContext(patch.object(relay.seek, "center", return_value=(20, 8)))
+        self.job = self.enterContext(patch("win32job.QueryInformationJobObject", return_value=(10, 15, 20)))
+        self.enterContext(patch("win32process.GetWindowThreadProcessId", return_value=(72, 20)))
+        self.enterContext(patch("win32service.GetThreadDesktop", side_effect=lambda tid: tid))
+        self.desktop = self.enterContext(patch("win32service.GetUserObjectInformation", return_value="private"))
+        self.child = Mock(pid=20)
+        self.child.parent.return_value = Mock(pid=15)
+        self.child.parent.return_value.parent.return_value = self.proc
+        self.enterContext(patch("psutil.Process", side_effect={20: self.child}.__getitem__))
+
+    def test_embedded_descendant_receives_local_coordinates(self):
+        relay.tap(self.proc, 1, {})
+        self.roam.private_desktop.assert_called()
+        self.gui.PostMessage.assert_called_with(2, 514, 0, relay.win32api.MAKELONG(6, 5))
+
+    def test_other_application_in_job_is_not_owned(self):
+        self.child.parent.return_value.parent.return_value = None
+        with self.assertRaisesRegex(ValueError, "lineage"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_intermediate_process_must_be_in_job(self):
+        self.job.return_value = (10, 20)
+        with self.assertRaisesRegex(ValueError, "lineage"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_process_outside_job_is_not_owned(self):
+        self.job.return_value = (10,)
+        with self.assertRaisesRegex(ValueError, "job"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_wrong_desktop_is_rejected(self):
+        self.desktop.side_effect = ["private", "elsewhere"]
+        with self.assertRaisesRegex(ValueError, "desktop"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_foreign_root_is_rejected(self):
+        self.gui.GetAncestor.return_value = 3
+        with self.assertRaisesRegex(ValueError, "Stale child tree"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_reparented_surface_aborts_before_click(self):
+        self.gui.GetParent.side_effect = [1, 3]
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            relay.tap(self.proc, 1, {})
+        self.gui.PostMessage.assert_not_called()
+
+    def test_same_process_child_does_not_need_job_lookup(self):
+        self.roam.pid.side_effect = lambda h: 10
+        relay.tap(self.proc, 1, {})
+        self.job.assert_not_called()
+        self.assertEqual(self.gui.PostMessage.call_count, 3)
 
 
 class RelayTests(unittest.TestCase):

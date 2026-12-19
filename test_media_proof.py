@@ -1,5 +1,6 @@
 """Local verification of media constraints. No network or desktop interaction."""
 
+import json
 import tempfile
 import unittest
 import wave
@@ -35,6 +36,53 @@ class MediaProofTests(unittest.TestCase):
             rules["and"] = [[lo, hi] * 7]
             with self.assertRaises(ValueError):
                 proof.derive("", source, {})
+
+    def test_calculated_predicate_precedes_rounding_and_named_paragraph_join(self):
+        source = {
+            "numbers": ["code,a,b", "x,7,4", "y,2001,1000", "z,1,3", "w,4,2"],
+            "body": ['ref "z"', 'text "Z"', '', 'ref "y"', 'text "Y"', '', 'ref "w"', 'text "W"'],
+        }
+        rules = {"numbers": {"header": 1, "and": [["result", "<=", 2]], "sort": ["result", "desc", "number"],
+                             "compute": {"name": "rate", "insert": 4, "expr": ["/", 2, 3], "places": 1}},
+                 "body": {"header": 0, "and": [["ref", "in", "numbers", "code"]]}}
+        with patch.object(proof.discovery, "decide", return_value={"filters": rules}):
+            audit = proof.derive("rate", source, {})
+        self.assertEqual(audit["rows"]["numbers"], ["code,a,b,rate", "w,4,2,2.0", "x,7,4,1.8", "z,1,3,0.3"])
+        self.assertEqual(audit["keep"]["body"], [1, 2, 6, 7, 8])
+        self.assertEqual(audit["filters"]["body"]["and"], [[1, "in", "numbers", 1]])
+
+    def test_ambiguous_or_undeclared_join_field_is_not_guessed(self):
+        for head, header in (("id,id", 1), ("id,item", 0), ("key,item", 1)):
+            source = {"flat": [head, "a,T", "b,F"], "copy": ["a", "b"]}
+            rules = {"flat": {"header": header, "and": [[2, "==", "T"]]},
+                     "copy": {"header": 0, "and": [[1, "in", "flat", "id"]]}}
+            with self.subTest(head=head), patch.object(proof.discovery, "decide", return_value={"filters": rules}):
+                with self.assertRaisesRegex(ValueError, "Ambiguous join"):
+                    proof.derive("", source, {})
+
+    def test_signed_matrix_first_row_is_not_a_header(self):
+        source = {"data": ["01 7 -3", "02 -6 4", "03 5 9"]}
+        rule = {"header": 1, "and": [], "compute": {"expr": ["-", 3, 2], "replace": 3}}
+        with patch.object(proof.discovery, "decide", return_value={"filters": {"data": rule}}):
+            audit = proof.derive("", source, {})
+        self.assertEqual(audit["rows"]["data"], ["01 7 -10", "02 -6 10", "03 5 4"])
+        self.assertEqual(audit["headers_adjusted"]["data"], {"proposed": 1, "detected": 0})
+
+    def test_structured_decision_does_not_accept_truncated_json(self):
+        with (patch("planner.os.environ", {"DEEPSEEK_API_KEY": "unit-test-only"}),
+              patch("planner.http.client.HTTPSConnection") as connect):
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [
+                b'{"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}',
+                b'{"choices":[{"finish_reason":"stop","message":{"content":"{\\"ok\\":true}"}}]}',
+            ]
+            fallbacks = []
+            data = proof.discovery.decide("check", {"tables": {}}, fallbacks)
+            self.assertEqual(data, {"ok": True})
+            self.assertEqual(fallbacks, ["compact"])
+            self.assertGreater(json.loads(conn.request.call_args.args[2])["max_tokens"], 240)
 
     def test_compute_quoted_cells_filter_and_sort_by_result(self):
         source = {"x": ["id,rate,units,note", '"a,b",1.005,1, ok ', 'z,6,2,"5"" bolt"', "j,3,0,-"]}

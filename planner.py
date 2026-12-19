@@ -113,12 +113,15 @@ def cloud_intent(provider, prompt, instruction, *, reason=False):
     payload = {"messages": [{"role": "system", "content": prompt},
                             {"role": "user", "content": instruction}],
                "temperature": 0, "response_format": {"type": "json_object"}}
+    # A structured plan can include two sets of up to 80 row indices and their rules.
+    # A retry with the same short intent budget can truncate even compact JSON.
+    budget = 768 if instruction.lstrip().startswith(("{", "[")) else 240
     if provider == "openai":
         host, path = "api.openai.com", "/v1/chat/completions"
-        payload.update(model="gpt-4.1-mini", max_completion_tokens=240, store=False)
+        payload.update(model="gpt-4.1-mini", max_completion_tokens=budget, store=False)
     else:
         host, path = "api.deepseek.com", "/chat/completions"
-        payload.update(model="deepseek-flash", max_tokens=6200 if reason else 240,
+        payload.update(model="deepseek-flash", max_tokens=6200 if reason else budget,
                        thinking={"type": "enabled" if reason else "disabled"})
     conn = http.client.HTTPSConnection(host, timeout=60 if reason else 15)
     try:
