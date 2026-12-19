@@ -37,6 +37,20 @@ def selection_restored(changes, residual):
     return u1 < x0 or u0 > x1 or v1 < y0 or v0 > y1
 
 
+def focused_frame(image, root, focus):
+    """Measure the editing client, excluding unrelated toolbar and status messages."""
+    import win32gui as gui
+
+    if root == focus:
+        return image
+    left, top = gui.ScreenToClient(root, gui.ClientToScreen(focus, (0, 0)))
+    w, h = gui.GetClientRect(focus)[2:]
+    box = (max(left, 0), max(top, 0), min(left + w, image.width), min(top + h, image.height))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        raise ValueError("Invisible editor focus")
+    return image.crop(box)
+
+
 def selection_signal(app, path):
     """Look for reversible selection feedback. This alone never proves write access."""
     import ensemble as engine
@@ -48,12 +62,16 @@ def selection_signal(app, path):
         return {}
     event = dict(actions=[])
 
+    focus = engine.focus_child(process, root)
+
     def capture(key):
         engine.guarded_input(app, [key], event)
         time.sleep(0.07)
         if engine.target(process, root) != root or rejection(engine.gui.GetWindowText(root)):
             raise ValueError("Selection probe changed window")
-        return engine.roam.render(process, root)
+        if engine.focus_child(process, root) != focus:
+            raise ValueError("Selection probe lost focus")
+        return focused_frame(engine.roam.render(process, root), root, focus)
 
     original = path.read_bytes()
     before = capture("ctrl+home")
@@ -200,6 +218,14 @@ def type_keys(app, focus, body, verify):
         user.AttachThreadInput(me, tid, False)
 
 
+def save_command(paths):
+    """Accept a single enabled in-place save, never Save As or Save All."""
+    hits = [(name, cmd) for name, cmd, enabled in paths if enabled
+            and type(cmd) is int and 0 < cmd <= 65535
+            and name.casefold() in ("file > save", "文件 > 保存")]
+    return hits[0] if len(hits) == 1 else None
+
+
 def try_native(app, state, rows, expected, path, steps):
     """Replace only after visual selection feedback. Accept only stable disk readback."""
     import ensemble as engine
@@ -228,8 +254,10 @@ def try_native(app, state, rows, expected, path, steps):
     if not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", engine.gui.GetWindowText(root), re.I):
         return False
     validate()
-    if path.read_bytes() != source.read_bytes() or engine.lines_for_edit(path) != rows:
+    original = source.read_bytes()
+    if path.read_bytes() != original or engine.lines_for_edit(path) != rows:
         raise ValueError("Stale native copy")
+    initial_title = engine.gui.GetWindowText(root)
     preferred = state[3].get("prefer_soft_break")
     separators = ("shift+enter", "enter") if preferred else ("enter", "shift+enter")
     slower = False
@@ -247,8 +275,11 @@ def try_native(app, state, rows, expected, path, steps):
         def frame():
             time.sleep(0.055)
             validate()
-            return engine.roam.render(proc, root)
+            if engine.focus_child(proc, root) != focus:
+                raise ValueError("Changed editor focus")
+            return focused_frame(engine.roam.render(proc, root), root, focus)
 
+        focus = engine.focus_child(proc, root)
         shortcuts = ("ctrl+a", "ctrl+shift+end")
         if state[3].get("alternative_selection"):
             shortcuts = shortcuts[::-1]
@@ -269,7 +300,6 @@ def try_native(app, state, rows, expected, path, steps):
                 return False
             raise ValueError("Lost selection on retry")
 
-        focus = engine.focus_child(proc, root)
         use_keys = state[3].get("layout_keys") and all(s.isascii() and "\t" not in s for s in expected)
         if use_keys:
             event.update(strategy="keyboard layout", layout_keys=True)
@@ -298,7 +328,24 @@ def try_native(app, state, rows, expected, path, steps):
             raise ValueError("No visible buffer response")
         if engine.focus_child(proc, root) != focus:
             raise ValueError("Changed focus after buffer check")
-        key("ctrl+s")
+        # A newly dirty document may expose a real Save command but no Ctrl+S accelerator.
+        title = engine.gui.GetWindowText(root)
+        menu = None
+        if not turn and "*" not in initial_title and "*" in title:
+            if (title.strip(" *") != initial_title.strip()
+                    or (re.search(r"[\\/]", title) and not engine.bound_copy(title, path))):
+                raise ValueError("Dirty document binding changed")
+            menu = save_command(engine.relay.menu_paths(proc, root))
+        if menu:
+            validate()
+            if (engine.focus_child(proc, root) != focus or engine.gui.GetWindowText(root) != title
+                    or path.read_bytes() != original or source.read_bytes() != original):
+                raise ValueError("Native menu save target changed")
+            engine.relay.dispatch(proc, root, menu, None)
+            event["actions"].append(menu[0])
+            event["menu_save"] = True
+        else:
+            key("ctrl+s")
         for _ in range(12):
             time.sleep(0.05)
             validate()

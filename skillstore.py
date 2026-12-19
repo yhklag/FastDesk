@@ -26,7 +26,7 @@ def failure_cause(error):
     return next((k for k, rx in _CAUSES.items() if re.search(rx, str(error), re.I)), "other")
 
 
-TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe"}
+TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm"}
 
 
 def _count(counts, key):
@@ -80,7 +80,9 @@ def load(path):
 def _record(memory, trace, lesson):
     successful = set()
     failures = {(r["name"], r["editor"]): r["error"] for r in trace.get("runs", []) if r.get("editor") and r.get("error")}
-    for attempt in trace.get("attempts", []):
+    attempts = trace.get("attempts", [])
+    last_bound = {(a["name"], a["id"]): i for i, a in enumerate(attempts) if a.get("bound")}
+    for i, attempt in enumerate(attempts):
         name, app = attempt["name"], attempt["id"]
         version = str(attempt.get("version") or trace.get("versions", {}).get(app, ""))
         ext = Path(name).suffix.lower()
@@ -92,6 +94,9 @@ def _record(memory, trace, lesson):
                 _count(counts, failure_cause(attempt["error"]))
             continue
         counts["bound"] += 1
+        if i != last_bound[name, app]:
+            counts["uncertain"] += 1
+            continue
         final = trace.get("software", {}).get(name) == app
         events = trace.get("steps", {}).get(name, [])
         # A previous editor may have saved a wrong file before the switch.
@@ -112,6 +117,8 @@ def _record(memory, trace, lesson):
                 _count(counts, "soft_break")
             if any(e.get("samples_verified") and e.get("confirmed_audio") for e in events[start:]):
                 _count(counts, "menu_undo")
+                if ext == ".wav" and attempt.get("promotion") and any(e.get("demotion") and e.get("samples_verified") for e in events[start:]):
+                    _count(counts, "wide_pcm")
             if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):
                 _count(counts, "tree_checkpoint")
             if attempt.get("probe", {}).get("trial") == "verified":

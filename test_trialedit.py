@@ -205,6 +205,25 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(self.changes)
 
 
+class FocusedFeedbackTests(unittest.TestCase):
+    def test_status_and_toolbar_are_not_selection_feedback(self):
+        from PIL import Image
+
+        before = Image.new("RGB", (450, 240), "white")
+        after = before.copy()
+        after.paste("black", (7, 215, 450, 240))
+        after.paste("black", (10, 0, 36, 12))
+        with patch.object(ensemble.gui, "ClientToScreen", return_value=(30, 75)), \
+             patch.object(ensemble.gui, "ScreenToClient", return_value=(5, 26)), \
+             patch.object(ensemble.gui, "GetClientRect", return_value=(0, 0, 430, 185)):
+            initial = trialedit.focused_frame(before, 3, 4)
+            self.assertEqual(initial.size, (430, 185))
+            self.assertTrue(ensemble.frame_delta(before, after))
+            self.assertFalse(ensemble.frame_delta(initial, trialedit.focused_frame(after, 3, 4)))
+            after.paste("navy", (20, 30, 85, 48))
+            self.assertTrue(ensemble.frame_delta(initial, trialedit.focused_frame(after, 3, 4)))
+
+
 class NativeTests(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
@@ -228,6 +247,7 @@ class NativeTests(unittest.TestCase):
             (trialedit.time, "sleep", None),
         ):
             stack.enter_context(patch.object(module, attr, return_value=value))
+        stack.enter_context(patch.object(trialedit, "focused_frame", side_effect=lambda im, *_: im))
         self.post = stack.enter_context(patch.object(ensemble.gui, "PostMessage"))
         stack.enter_context(patch.object(ensemble, "guarded_input", side_effect=self.key))
         stack.enter_context(patch.object(ensemble, "frame_delta", side_effect=lambda *_: self.response))
@@ -241,6 +261,43 @@ class NativeTests(unittest.TestCase):
 
     def run_native(self):
         return trialedit.try_native(self.app, self.state, self.rows, self.kept, self.path, self.steps)
+
+    def test_only_unique_enabled_in_place_save(self):
+        menu = [("File > Save", 90, True), ("File > Save As", 91, True)]
+        self.assertEqual(trialedit.save_command(menu), ("File > Save", 90))
+        self.assertIsNone(trialedit.save_command(menu + [("文件 > 保存", 92, True)]))
+        for label, cmd, enabled in (("File > Save All", 1, True), ("File > Save", 2, False),
+                                    ("Plugin > Save", 5, True), ("File > Save", None, True)):
+            self.assertIsNone(trialedit.save_command([(label, cmd, enabled)]))
+
+    def test_dirty_menu_save_requires_verified_readback(self):
+        ensemble.gui.GetWindowText.side_effect = lambda _: self.path.name + (" *" if self.post.called else "")
+        menu = [("File > Save", 90, True)]
+        with patch.object(ensemble.relay, "menu_paths", return_value=menu), \
+                patch.object(ensemble.relay, "dispatch") as dispatch:
+            with self.assertRaisesRegex(ValueError, "readback mismatch"):
+                self.run_native()
+            self.assertFalse(self.steps[-1].get("verified"))
+            self.steps.clear()
+            self.post.reset_mock()
+            dispatch.side_effect = lambda *_: self.path.write_text("\n".join(self.kept), "utf8")
+            self.assertTrue(self.run_native())
+            self.assertTrue(self.steps[-1]["menu_save"])
+            self.assertEqual(self.steps[-1]["stable_reads"], 2)
+            self.assertNotIn("ctrl+s", self.steps[-1]["actions"])
+
+    def test_changed_document_during_menu_inspection_aborts(self):
+        ensemble.gui.GetWindowText.side_effect = lambda _: self.path.name + (" *" if self.post.called else "")
+
+        def inspect(*_):
+            self.path.write_text("outside change", "utf8")
+            return [("File > Save", 10, True)]
+
+        with patch.object(ensemble.relay, "menu_paths", side_effect=inspect), \
+                patch.object(ensemble.relay, "dispatch") as dispatch:
+            with self.assertRaisesRegex(ValueError, "target changed"):
+                self.run_native()
+            dispatch.assert_not_called()
 
     def test_selected_but_unresponsive_buffer_does_not_save(self):
         with patch.object(ensemble, "frame_delta", side_effect=[self.response, {}]):

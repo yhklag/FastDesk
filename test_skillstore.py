@@ -30,6 +30,16 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_retry_learns_precision_only_from_verified_result(self):
+        name = "test.wav"
+        self.trace.update(software={name: "artist"}, checks={name: dict(ok=True)},
+                          attempts=[dict(name=name, id="artist", bound=True, promotion=wide) for wide in (False, True)],
+                          steps={name: [dict(written=True, demotion=True, confirmed_audio=["reverse"], samples_verified=True)]})
+        memory = skillstore.update(self.path, self.trace, self.lesson)
+        record = memory["capabilities"]["artist"]["1.0"][".wav"]
+        self.assertEqual(record["written"], 1)
+        self.assertEqual(record["evidence"].get("wide_pcm"), 1)
+
     def test_verified_tree_evidence_is_distinct_from_failures(self):
         step = self.trace["steps"][self.name][0]
         step.update(checkpoint_pixels=["half"], pixels_verified=True)

@@ -12,6 +12,58 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_notice_close_requires_explicit_non_editing_prompt(self):
+        close = dict(kind="Button", name="Close", enabled=True)
+        text = dict(kind="Text", name="A new version is available")
+        rows = [close, text, dict(kind="Button", name="Install", enabled=True)]
+        self.assertEqual(ensemble.notice_button("Updates", rows), close)
+        self.assertIsNone(ensemble.notice_button("Save changes", rows))
+        self.assertIsNone(ensemble.notice_button("Updates", rows + [close]))
+        self.assertIsNone(ensemble.notice_button("Updates", rows + [dict(kind="Edit", name="")]))
+        self.assertIsNone(ensemble.notice_button("Updates", [close, dict(text, name="new version, unsaved changes")]))
+
+
+    def test_visual_identity_combines_frame_window_and_control_state(self):
+        state = dict(frame_key="abc", view="editor", title="abc", size=[240, 90], items={"8": "Edit"})
+        key = ensemble.view_key(1, 7, state)
+        self.assertEqual(len(key), 16)
+        self.assertNotEqual(key, ensemble.view_key(1, 8, state))
+        self.assertNotEqual(key, ensemble.view_key(2, 7, state))
+        self.assertNotEqual(key, ensemble.view_key(1, 7, dict(state, frame_key="efg")))
+        self.assertNotEqual(key, ensemble.view_key(1, 7, dict(state, items={"8": "Undo"})))
+
+    def test_format_prompt_requires_confirmed_save_and_matching_window(self):
+        state = dict(view="popup", key="z", title="Save Options: PNG", items={"2": "Button OK @54,60"})
+        saved = dict(commit=True, matched="visual", predicted={"before": "target"}, after="z", actions=["Save"])
+        resume = ensemble.format_prompt("img.png", state, [saved])
+        self.assertEqual(resume["actions"], [["click", "2"]])
+        for bad in (dict(after="b"), dict(commit=False), dict(predicted={"before": "source"}),
+                    dict(actions=["Save As"]), dict(matched="other")):
+            self.assertIsNone(ensemble.format_prompt("img.png", state, [dict(saved, **bad)]))
+        self.assertIsNone(ensemble.format_prompt("img.bmp", state, [saved]))
+        state["items"]["4"] = "Button OK @12,99"
+        self.assertIsNone(ensemble.format_prompt("img.png", state, [saved]))
+
+    def test_verified_editor_can_take_over_riskier_text(self):
+        names = {"seq.txt": "A", "ledger.csv": "B"}
+        choices = {n: ["A", "B"] for n in names}
+        rows = {"seq.txt": ["abc"], "ledger.csv": ["1234567"]}
+        audit = {"keep": {n: [1] for n in names}}
+        states = {"seq.txt": (0, 0, 0, {"probe": dict(control=True, trial="verified")}),
+                  "ledger.csv": (0, 0, 0, {"probe": dict(selection_feedback=True)})}
+        args = (states, names, choices, rows, audit)
+        versions = {"A": "1", "B": "1"}
+        self.assertEqual(ensemble.reassignment(*args, {}, versions), {"seq.txt": "B", "ledger.csv": "A"})
+        known = {"capabilities": {"B": {"1": {".csv": {"written": 1}}}}}
+        self.assertIsNone(ensemble.reassignment(*args, known, versions))
+        choices["seq.txt"] = ["A"]
+        self.assertIsNone(ensemble.reassignment(*args, {}, versions))
+
+    def test_same_menu_after_verified_edit_is_not_a_loop(self):
+        a = dict(before="frm", after="menu", actions=["Edit"], confirmed_audio=[])
+        self.assertFalse(ensemble.stalled([a, dict(a, confirmed_audio=["swap"])]))
+        self.assertTrue(ensemble.stalled([a, a]))
+
     def test_tree_navigation_uses_live_menu_and_validates_save(self):
         state = dict(invokable={"7": "geometry", "3": "save"}, dirty=False,
                      items={"7": "Button Image @6,8", "3": "Button Save @2,4"})
