@@ -26,7 +26,8 @@ def failure_cause(error):
     return next((k for k, rx in _CAUSES.items() if re.search(rx, str(error), re.I)), "other")
 
 
-TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm"}
+TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
+              "clock_44100", "clock_48000", "clock_96000"}
 
 
 def _count(counts, key):
@@ -117,6 +118,12 @@ def _record(memory, trace, lesson):
                 _count(counts, "soft_break")
             if any(e.get("samples_verified") and e.get("confirmed_audio") for e in events[start:]):
                 _count(counts, "menu_undo")
+                rate = attempt.get("clock", {}).get("after", {}).get("rate")
+                if rate in (44100, 48000, 96000) and any(
+                    e.get("clock_restored", {}).get("before", {}).get("rate") == rate
+                    and e.get("samples_verified") and e.get("export_verified") for e in events[start:]
+                ):
+                    _count(counts, f"clock_{rate}")
                 if ext == ".wav" and attempt.get("promotion") and any(e.get("demotion") and e.get("samples_verified") for e in events[start:]):
                     _count(counts, "wide_pcm")
             if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):

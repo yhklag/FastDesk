@@ -10,6 +10,41 @@ import relay
 import soundaction
 
 
+class SingleClipTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tone.wav"
+        with wave.open(str(self.path), "wb") as sound:
+            sound.setparams((2, 2, 8000, 0, "NONE", ""))
+            sound.writeframes(b"\0" * 4 * 2002)
+        self.rows = [dict(kind="Text", enabled=True, name=value)
+                     for value in ("1 clip", "tone · 00:00.250", "1 track", "48 kHz\nSTEREO")]
+
+    def test_project_without_file_title_needs_one_matching_duration(self):
+        self.assertTrue(soundaction.single_clip(self.rows, self.path))
+        for label in ("tone · 00:00.252", "atone · 00:00.250", "tone.mp3 · 00:00.250"):
+            with self.subTest(label=label):
+                rows = [self.rows[0], dict(self.rows[1], name=label)]
+                self.assertFalse(soundaction.single_clip(rows, self.path))
+        self.assertFalse(soundaction.single_clip(self.rows[1:], self.path))
+        for label in ("2 clips", "2 tracks", "tone · 00:00.250", "other · 00:00.250"):
+            self.assertFalse(soundaction.single_clip(self.rows + [dict(self.rows[0], name=label)], self.path))
+
+    def test_project_clock_must_be_unambiguous_and_stereo(self):
+        self.assertEqual(soundaction._clip_clock(self.rows), 48000)
+        for name in ("48 kHz", "32 kHz mono"):
+            self.assertIsNone(soundaction._clip_clock([dict(self.rows[0], name=name)]))
+        other = dict(self.rows[0], name="44.1 kHz STEREO")
+        self.assertEqual(soundaction._clip_clock([other]), 44100)
+        self.assertIsNone(soundaction._clip_clock([other, *self.rows]))
+
+    def test_disabled_ambiguous_or_external_export_does_not_match(self):
+        export = dict(kind="Button", name="Export", enabled=True)
+        self.assertEqual(soundaction._unique([export], "export", "Button"), export)
+        for options in ([export, export], [dict(export, enabled=False)], [dict(export, name="Export to Web")]):
+            with self.assertRaisesRegex(ValueError, "unique"):
+                soundaction._unique(options, "export", "Button")
+
+
 class AudioTransitionTests(unittest.TestCase):
     def setUp(self):
         self.view = dict(view="editor", key="a", items={
@@ -144,6 +179,20 @@ class DepthTests(unittest.TestCase):
         with wave.open(str(path), "wb") as target:
             target.setparams((2, 2, 48000, 0, "NONE", ""))
             target.writeframes(struct.pack(f"<{len(words)}h", *words))
+
+    def test_clock_retry_changes_no_samples_and_requires_bound_copy(self):
+        start = self.path.read_bytes()
+        for rate in (True, -44100, 0, 48000.0):
+            with self.assertRaises(ValueError):
+                soundaction.retag_rate(self.path, rate)
+        with self.assertRaises(ValueError):
+            soundaction.retag_rate(self.source, 44100)
+        meta = soundaction.retag_rate(self.path, 22050)
+        self.assertEqual(meta["before"]["rate"], 48000)
+        self.assertEqual(meta["after"]["rate"], 22050)
+        self.assertEqual(start[44:], self.path.read_bytes()[44:])
+        soundaction.retag_rate(self.path, 48000)
+        self.assertEqual(start, self.path.read_bytes())
 
     def test_repack_preserves_signal_and_rejects_lost_precision(self):
         original = self.path.read_bytes()

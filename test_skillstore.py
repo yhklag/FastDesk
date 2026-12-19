@@ -30,6 +30,19 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_remember_only_confirmed_working_clock(self):
+        name = "sound.wav"
+        attempt = dict(name=name, id="artist", bound=True, clock={"after": {"rate": 48000}})
+        step = dict(written=True, samples_verified=True, confirmed_audio=["swap"],
+                    clock_restored={"before": {"rate": 48000}})
+        self.trace.update(software={name: "artist"}, checks={name: dict(ok=True)},
+                          attempts=[attempt], steps={name: [step]})
+        for verified in (False, True):
+            step["export_verified"] = verified
+            memory = skillstore.update(self.path, self.trace, self.lesson)
+            stats = memory["capabilities"]["artist"]["1.0"][".wav"]
+            self.assertEqual(stats["evidence"].get("clock_48000", 0), int(verified))
+
     def test_retry_learns_precision_only_from_verified_result(self):
         name = "test.wav"
         self.trace.update(software={name: "artist"}, checks={name: dict(ok=True)},

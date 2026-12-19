@@ -12,6 +12,74 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_audio_swap_needs_a_unique_specific_output_and_competing_bindings(self):
+        states = {"a": [None]*3 + [dict(single_clip=True)], "b": [None]*3 + [{}]}
+        initial = {"a": "x", "b": "y"}
+        ops = {"a": ["swap"], "b": ["invert:2"]}
+        def assign(options):
+            return ensemble.reassignment(states, initial, options, {}, dict(audio=ops), {}, {})
+        both = {n: ["x", "y"] for n in states}
+        self.assertEqual(assign(both), {"a": "y", "b": "x"})
+        self.assertIsNone(assign(dict(both, b=["y"])))
+        ops["a"] = ["invert:1"]
+        self.assertIsNone(assign(both))
+
+    def test_failed_start_demoted_without_dropping_the_candidate(self):
+        pool = {k: dict(desc="audio editor", version="1", bytes=30, reserve=k=="y") for k in "xy"}
+        stats = dict(written=0, failed=0, unbound=1, evidence={"startup": 1})
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {"a.wav": ["x"]}}):
+            def ranked(memory):
+                return ensemble.elect(pool, "sound", ["a.wav"], memory)["choices"]["a.wav"]
+            self.assertEqual(ranked({}), ["x", "y"])
+            self.assertEqual(ranked(dict(capabilities={"x": {"1": {".wav": stats}}})), ["y", "x"])
+
+    def test_project_export_is_bound_to_verified_preview(self):
+        self.assertTrue(ensemble.project_title(Path("photo.png"), "Editor • [photo.project*]"))
+        self.assertFalse(ensemble.project_title(Path("photo.png"), "Editor • [photo.PNG*]"))
+        self.assertFalse(ensemble.project_title(Path("photo.png"), "Editor • [newphoto.project*]"))
+        state = dict(view="editor", project=True, items={"1": "Button Save @2,3", "2": "Button Export... @3,3"},
+                     capability=dict(visible="target", controls={"1": "Save"}))
+        history = [dict(actions=["Rotate 180°"], preview_verified=True)]
+        step = ensemble.visual_step(state, ["half"], history)
+        self.assertTrue(step["export_copy"])
+        self.assertEqual(step["actions"], [["click", "2"]])
+        self.assertFalse(ensemble.visual_step(state, ["half"], []).get("export_copy"))
+        state["capability"]["occluded"] = True
+        self.assertFalse(ensemble.visual_step(state, ["half"], history).get("export_copy"))
+        state["capability"].pop("occluded")
+        state["items"]["3"] = "Button Export... @4,3"
+        self.assertFalse(ensemble.visual_step(state, ["half"], history)["actions"])
+
+    def test_export_requires_unique_file_field_and_submit(self):
+        field = dict(kind="Edit", name="File name:", enabled=True, write=True)
+        button = dict(kind="Button", name="Save", enabled=True)
+        self.assertEqual(ensemble.export_fields([field, button]), (field, button))
+        for rows in ([field, button, field], [field, button, button], [dict(field, name="URL"), button],
+                     [field, dict(button, name="Save All")], [dict(field, write=False), button]):
+            with self.assertRaisesRegex(ValueError, "destination"):
+                ensemble.export_fields(rows)
+
+    def test_disabled_transform_probe_needs_selection_and_no_previous_retry(self):
+        state = dict(view="editor", disabled_edits=["flip", "mirror"], capability=dict(visible="source"),
+                     items={"1": "MenuItem Select @1,3"})
+        step = ensemble.visual_step(state, ["mirror", "cw"], [])
+        self.assertTrue(step["select_canvas"])
+        self.assertEqual(step["actions"][-1], ["key", "ctrl+a"])
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], [dict(actions=["ctrl+a"])]))
+        self.assertIsNone(ensemble.visual_step(state, ["half"], []))
+        self.assertIsNone(ensemble.visual_step(dict(state, items={}), ["mirror"], []))
+
+    def test_compound_orientation_can_use_object_then_canvas_controls(self):
+        items = {"1": "MenuItem Canvas @10,4", "2": "MenuItem Transform @10,24"}
+        state = dict(view="editor", capability=dict(visible="source"), items=items)
+        ops = ["flip", "ccw"]
+        self.assertEqual(ensemble.visual_step(state, ops, [])["actions"], [["click", "2"]])
+        state["capability"].update(visible="partial", matched=1)
+        self.assertEqual(ensemble.visual_step(state, ops, [])["actions"], [["click", "1"]])
+        items["3"] = "MenuItem Rotate 90° CCW @23,40"
+        state["capability"]["controls"] = {"3": "Rotate 90° CCW"}
+        self.assertEqual(ensemble.visual_step(state, ops, [])["probe"], ops)
+
     def test_notice_close_requires_explicit_non_editing_prompt(self):
         close = dict(kind="Button", name="Close", enabled=True)
         text = dict(kind="Text", name="A new version is available")
