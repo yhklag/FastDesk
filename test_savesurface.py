@@ -51,6 +51,34 @@ class ImageSaveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             savesurface._output(dest)
 
+    def test_resume_requires_verified_target_in_current_editor(self):
+        app = (self.target.name, None, 11)
+        event = dict(commit=True, matched="visual", predicted=dict(before="target"))
+        events = [dict(preview_verified=True), dict(editor="new"), event]
+        log = dict(steps={app[0]: events}, audit=dict(images={app[0]: ["mirror"]}))
+        with patch.object(savesurface, "export") as save:
+            self.assertFalse(savesurface.resume_picker(app, None, self.target, 42, {}))
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                savesurface.resume_picker(app, None, self.target, 42, log)
+            save.assert_not_called()
+            events.insert(-1, dict(preview_verified=True))
+            self.assertTrue(savesurface.resume_picker(app, None, self.target, 42, log))
+            save.assert_called_once_with(app, None, self.target, ["mirror"], event, None, picker=42)
+            self.assertTrue(event["resumed_save"])
+
+    def test_resume_rejects_other_owner_without_input(self):
+        for directory in ("inputs", "delivery"):
+            (self.root / directory).mkdir()
+            (self.root / directory / self.target.name).write_bytes(b"original")
+        path = self.root / "delivery" / self.target.name
+        with (patch.object(savesurface.roam, "private_desktop"),
+              patch.object(savesurface.relay, "active"),
+              patch.object(savesurface.gui, "GetWindow", return_value=99),
+              patch.object(savesurface.gui, "PostMessage") as send,
+              self.assertRaisesRegex(ValueError, "Unbound image save dialog")):
+            savesurface.export((path.name, None, 11), None, path, ["half"], {}, None, picker=42)
+        send.assert_not_called()
+
     def test_modified_copy_rejected_before_trigger(self):
         for directory, value in (("inputs", b"original"), ("delivery", b"changed")):
             (self.root / directory).mkdir()

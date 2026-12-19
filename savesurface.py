@@ -44,7 +44,24 @@ def _output(requested):
     return files[0]
 
 
-def export(app, bridge, path, ops, event, trigger):
+def resume_picker(app, bridge, path, picker, log):
+    """Save can open a picker instead of writing in place. Avoid overwriting an existing name."""
+    name = app[0]
+    ops = log.get("audit", {}).get("images", {}).get(name)
+    events = log.get("steps", {}).get(name, [])
+    if not ops or not events or events[-1].get("matched") != "visual":
+        return False
+    event = events[-1]
+    start = max((i + 1 for i, step in enumerate(events) if step.get("editor")), default=0)
+    if (not event.get("commit") or event.get("predicted", {}).get("before") != "target"
+            or not any(step.get("preview_verified") for step in events[start:-1])):
+        raise ValueError("Unverified image save")
+    export(app, bridge, path, ops, event, None, picker=picker)
+    event["resumed_save"] = True
+    return True
+
+
+def export(app, bridge, path, ops, event, trigger, *, picker=None):
     """Use an isolated destination after a live, verified canvas edit."""
     import ensemble as e
 
@@ -80,11 +97,21 @@ def export(app, bridge, path, ops, event, trigger):
         raise ValueError("Missing image save dialog")
 
     unchanged()
-    relay.active(proc, root)
-    if e.target(proc, root) != root or not e.picture_bound(source, roam.render(proc, root), ops):
+    if picker is None:
+        relay.active(proc, root)
+        if e.target(proc, root) != root:
+            raise ValueError("Unexpected active popup")
+    else:
+        owned(picker)
+        if gui.GetClassName(picker) != "#32770":
+            raise ValueError("Unexpected save window")
+    if not e.picture_bound(source, roam.render(proc, root), ops):
         raise ValueError("Changed image preview")
-    trigger()
-    h = popup(root)
+    if picker is None:
+        trigger()
+        h = popup(root)
+    else:
+        h = picker
     if gui.GetClassName(h) != "#32770":
         frame = roam.render(proc, h)
         rows = bridge.call(h)["rows"]
@@ -109,10 +136,12 @@ def export(app, bridge, path, ops, event, trigger):
                and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出")]
     if not field or len(buttons) != 1 or not gui.IsChild(h, field) or roam.pid(field) != proc.pid:
         raise ValueError("Ambiguous image destination")
-    if explicit:
-        if Path(relay.native.read_value(field, 512)).name.casefold() != name.casefold():
+    if explicit or picker is not None:
+        initial = relay.native.read_value(field, 512)
+        if (explicit or initial) and Path(initial).name.casefold() != name.casefold():
             raise ValueError("Ambiguous export name")
-        event["format_verified"] = path.suffix
+        if initial:
+            event["format_verified"] = path.suffix
     with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
         staged = Path(folder) / name
         roam.replace(field, str(staged))
@@ -126,7 +155,8 @@ def export(app, bridge, path, ops, event, trigger):
         gui.PostMessage(buttons[0], 245, 0, 0)
         for _ in range(55):
             time.sleep(.08)
-            if gui.IsWindowEnabled(root) and not gui.IsWindowVisible(h) and any(staged.parent.iterdir()):
+            if (gui.IsWindowEnabled(root) and not gui.IsWindowVisible(h)
+                    and (staged.is_file() or staged.with_name(name + path.suffix).is_file())):
                 break
         else:
             raise ValueError("Incomplete image export")

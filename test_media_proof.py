@@ -309,6 +309,44 @@ class MediaProofTests(unittest.TestCase):
         self.assertEqual(audit["images"]["chart.png"], ["mirror"])
         self.assertEqual(audit["retries"], 1)
 
+    def test_replan_table_quantifier_on_media_and_preserve_condition(self):
+        sizes = {"picture": dict(width=24, height=17), "clip": dict(kind="audio", channels=2, rate=32000)}
+        branch = {"when": ["clip", "all", 1, ">", 99], "then": ["cw"], "else": ["half"]}
+        bad = {"images": {"picture": branch}, "audio": {"clip": ["swap"]}}
+        condition = ["and", ["clip", "rate", ">=", 32000], ["clip", "channels", "==", 2]]
+        good = dict(bad, images={"picture": dict(branch, when=condition)})
+        with patch.object(proof.discovery, "decide", side_effect=[bad, good]) as model:
+            audit = proof.derive("", {}, sizes)
+        self.assertEqual(audit["images"]["picture"], ["cw"])
+        self.assertEqual(audit["retries"], 1)
+        self.assertIn("not a table", audit["rejected"][0])
+        request = model.call_args.args[1]
+        self.assertEqual(request["numeric_fields"]["clip"], ["channels", "rate"])
+        self.assertIn("numeric_fields", request["repair"])
+        with patch.object(proof.discovery, "decide", side_effect=[bad, dict(good, images={"picture": ["cw"]})]):
+            with self.assertRaisesRegex(ValueError, "dropped media condition"):
+                proof.derive("", {}, sizes)
+
+    def test_bad_first_input_does_not_release_later_audio_branch(self):
+        sizes = {"picture": dict(width=24, height=17), "clip": dict(kind="audio", channels=2, rate=32000)}
+        branch = {"when": ["picture", "width", ">", "height"], "then": ["swap"], "else": ["reverse"]}
+        bad = {"images": {"picture": {"when": []}}, "audio": {"clip": [branch]}}
+        retry = {"images": {"picture": dict(branch, then=["mirror"], **{"else": ["flip"]})},
+                 "audio": {"clip": ["swap"]}}
+        with patch.object(proof.discovery, "decide", side_effect=[bad, retry]):
+            with self.assertRaisesRegex(ValueError, "dropped media condition"):
+                proof.derive("", {}, sizes)
+
+    def test_unknown_media_fields_have_safe_errors(self):
+        sizes = {"picture": dict(width=33, height=19)}
+        self.assertTrue(proof.media_condition(["picture", "width", ">", ["picture", "height"]],
+                                              sizes, {}, {}, {}, {}))
+        for when in (["private", "width", ">", 10], ["picture", "private", "==", 3],
+                     ["picture", "width", "private", 10], ["picture", "any", 3, "==", "private"]):
+            with self.subTest(when=when), self.assertRaises(ValueError) as problem:
+                proof.media_condition(when, sizes, {}, {}, {}, {})
+            self.assertNotIn("private", str(problem.exception))
+
     def test_compound_conditions_and_singleton_branch(self):
         sizes = {"a": dict(width=20, height=13), "b": dict(width=21, height=18)}
         when = ["and", ["a", "width", ">", "height"], ["b", "height", "<", "a", "width"]]

@@ -32,6 +32,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(order, ["c", "a", "b"])
         self.assertFalse(evidence["transferred"])
 
+    def test_accessible_menu_is_only_a_tiebreaker_until_written(self):
+        pool = {k: dict(desc="Accessible audio editor", version="2", signals=s) for k, s in
+                (("a", ["waveform", "save"]), ("b", ["menu"]), ("c", []))}
+        for failures in ([], ["commit"]):
+            order, _ = ensemble.responsive_order("x.wav", list(pool), pool, failures, {})
+            self.assertEqual(order, ["b", "a", "c"])
+        caps = {"a": {"2": {".wav": dict(written=1, failed=0, unbound=0, evidence={"menu_undo": 1})}}}
+        ordered, _ = ensemble.responsive_order("x.wav", list(pool), pool, [], dict(capabilities=caps))
+        self.assertEqual(ordered[0], "a")
+
+    def test_revisit_sibling_only_once_after_menu_closed_without_replacement(self):
+        state = dict(view="editor", capability=dict(visible="source"), items={"3": "MenuItem Image @31,4"},
+                     transition=dict(action=["Image"], disappeared=["Rotate"], appeared=[]))
+        prev = dict(strategy="inspect menu", actions=["Image"])
+        self.assertEqual(ensemble.visual_step(state, ["mirror"], [prev])["actions"], [["click", "3"]])
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], [prev, prev]))
+        state["transition"]["appeared"] = ["Export"]
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], [prev]))
+
     def test_selection_scope_requires_readable_toggle_and_full_selection(self):
         state = dict(view="editor", bound_raster=True, angle_pair=[[20, 10], [62, 10]],
                      capability=dict(visible="source"), items={"s": "MenuItem Selection @50,10",
@@ -83,6 +102,10 @@ class EvidenceTests(unittest.TestCase):
                 z.writestr("Editor.dll", b"Export Track Waveform")
                 z.writestr("other.dll", b"save as")
             self.assertEqual(ensemble.resource_signals(f, dict(exe="editor.exe")), {"waveform", "geometry"})
+            with zipfile.ZipFile(f, "a") as z:
+                z.writestr("bin/editor.exe", b"QAction QMenu QMainWindow")
+            self.assertIn("menu", ensemble.resource_signals(f, dict(exe="editor.exe")))
+            self.assertNotIn("menu", ensemble.resource_signals(f, dict(exe="other.exe")))
 
     def test_keep_checked_orientation_only_in_an_attached_transform_popup(self):
         parent = dict(view="editor", items={"4": "Button 旋转 @22,35"},

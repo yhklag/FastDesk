@@ -10,6 +10,7 @@ import proof
 import soundaction
 import audiomenu
 import soundpopup
+import soundreceipt
 import savesurface
 import retryhint
 import skillstore
@@ -195,6 +196,17 @@ def resource_signals(path, meta):
         module = Path(meta["exe"]).with_suffix(".dll").name.casefold()
         for item in z.infolist():
             name = Path(item.filename)
+            if not item.flag_bits & 1 and item.file_size:
+                if re.fullmatch(r"(?i)(?:wxmsw\d+\w*|qt[56]widgets)\.dll", name.name):
+                    hints.add("menu")
+                if name.name.casefold() == Path(meta["exe"]).name.casefold() and budget:
+                    with z.open(item) as f:
+                        data = f.read(min(2 << 20, budget))
+                    budget -= len(data)
+                    raw = data.lower().replace(b"\0", b"")
+                    if (all(s in raw for s in (b"qmenu", b"qaction", b"qmainwindow"))
+                            or all(s in raw for s in (b"createmenu", b"getmenuiteminfow"))):
+                        hints.add("menu")
             if not (name.name.casefold() == module or re.fullmatch(
                     r"(?i)(?:en(?:[-_]us)?|zh(?:[-_]cn)?)\.(?:json|ini|xml|lang)", name.name)):
                 continue
@@ -269,17 +281,24 @@ def responsive_order(name, choices, pool, failures, learned):
         seen = seen or any(stats.get("evidence", {}).get("menu_preview")
                            for versions in learned.get("capabilities", {}).values()
                            for formats in versions.values() for ext, stats in formats.items() if ext in group)
+
+    def media_hint(key):
+        hints = set(pool[key].get("signals", []))
+        pair = {signal, "save"} <= hints
+        accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
+        menu = "menu" in hints and (signal in hints or bool(accessible))
+        return int(pair) + 2 * menu
+
     if not seen and not failures:
-        # For first contact require both editing and persistence vocabulary, never a save string alone.
-        if group is not TEXT_EXTENSIONS and any({signal, "save"} <= set(pool[k].get("signals", [])) for k in choices):
-            ordered = sorted(choices, key=lambda k: not (verified_output(name, k, pool, learned)
-                             or {signal, "save"} <= set(pool[k].get("signals", []))))
+        if group is not TEXT_EXTENSIONS and any(map(media_hint, choices)):
+            ordered = sorted(choices, key=lambda k: 6 if verified_output(name, k, pool, learned)
+                             else media_hint(k), reverse=True)
             return ordered, dict(seek=signal, transferred=False, failures=[], static_pair=True)
         return choices, None
 
     def weight(key):
         if verified_output(name, key, pool, learned):
-            return 4
+            return 6
         caps = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
         if caps.get(fmt, {}).get("evidence", {}).get("startup"):
             return -2
@@ -287,6 +306,8 @@ def responsive_order(name, choices, pool, failures, learned):
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
             if not re.search(r"(?i)\b" + re.escape(fmt[1:]) + r"\b", pool[key]["desc"]):
                 return -1
+        if group is not TEXT_EXTENSIONS and media_hint(key) >= 2:
+            return 2 + media_hint(key)
         return (2 * (signal in signals) + ("save" in signals if "commit" in failures else 0))
 
     return sorted(choices, key=weight, reverse=True), dict(seek=signal, transferred=seen, failures=list(failures))
@@ -653,7 +674,7 @@ def choose(cache, goal, names, exclude, memory, additional=None):
                     extra = resource_signals(package(cache, pool[k]), pool[k])
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
-            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline")
+            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu")
                                   if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
@@ -1943,6 +1964,14 @@ def visual_step(state, ops, history):
         families.insert(1, "edit|编辑")
     last_edit = max((i + 1 for i, v in enumerate(history) if v.get("preview_verified")), default=0)
     explored = {label for e in history[last_edit:] for label in e.get("actions", [])}
+    # Menubars can consume the first click on a sibling just to dismiss the old popup.
+    transition = state.get("transition", {})
+    if (history and history[-1].get("strategy") == "inspect menu" and transition.get("disappeared")
+            and not transition.get("appeared") and len(transition.get("action", [])) == 1
+            and not info.get("occluded") and history[-1].get("actions") == transition["action"]):
+        sibling = transition["action"][0]
+        if sum(sibling in e.get("actions", []) for e in history[last_edit:]) == 1:
+            explored.discard(sibling)
     for family in families:
         for key, item in state["items"].items():
             match = re.fullmatch(r"(?i)MenuItem (" + family + r") @\d+,\d+", item)
@@ -2428,6 +2457,8 @@ def confirm_save_copy(p, base, path, bridge, log, prior):
         return
     report = dict(events=log.setdefault("dialogs", []))
     layer = dialogs[0]
+    if savesurface.resume_picker((path.name, p, base), bridge, path, layer, log):
+        return
     others = set(roam.handles(p)) - {layer}
     relay.dialog(p, layer, path, bridge, report)
     for _ in range(30):
@@ -2681,7 +2712,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             return current
         waveform = (request.get("matched") == "wave_table"
                     and data.get("capability", {}).get("waveform", {}).get("lanes"))
-        audio_menu = {"audio_menu": audiomenu, "audio_popup": soundpopup}.get(request.get("matched"))
+        audio_menu = {"audio_menu": audiomenu, "audio_popup": soundpopup,
+                      "audio_receipt": soundreceipt}.get(request.get("matched"))
         if audio_menu:
             previous = log["steps"][n][:-1]
             start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
@@ -4350,6 +4382,8 @@ def run(tmp, x, port):
                     return ex.submit(dict, matched="audio_menu", expect="Verify selected audio and effect receipts")
                 if soundpopup.propose(state, objective["expected_audio"], history):
                     return ex.submit(dict, matched="audio_popup", expect="Verify native menu and sample selection")
+                if soundreceipt.propose(state, objective["expected_audio"], history):
+                    return ex.submit(dict, matched="audio_receipt", expect="Verify new selection and effect log entries")
                 proposal = soundaction.propose(state, objective["expected_audio"], history)
                 if not proposal and state.get("capability", {}).get("waveform", {}).get("lanes"):
                     if (not history and state["capability"]["waveform"].get("visible") == "source"
