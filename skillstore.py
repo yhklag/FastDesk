@@ -128,7 +128,8 @@ def _record(memory, trace, lesson):
                     _count(counts, "wide_pcm")
             if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):
                 _count(counts, "tree_checkpoint")
-            if (any(e.get("menu_preview") and e.get("preview_verified") for e in events[start:])
+            if (any((e.get("menu_preview") or e.get("angle_trial")) and e.get("preview_verified")
+                    for e in events[start:])
                     and any(e.get("pixels_verified") for e in events[start:])):
                 _count(counts, "menu_preview")
             if attempt.get("probe", {}).get("trial") == "verified":

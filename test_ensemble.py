@@ -25,6 +25,46 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(ensemble.verified_output("a.png", "9", pool, learned))
         self.assertEqual(ensemble.responsive_order("b.bmp", ["9", "0"], pool, [], learned)[0], ["0", "9"])
 
+    def test_cold_start_requires_two_signals_and_keeps_every_option(self):
+        pool = {k: dict(desc="Image editor", version="1", signals=s) for k, s in
+                (("a", []), ("b", ["save"]), ("c", ["geometry", "save"]))}
+        order, evidence = ensemble.responsive_order("x.png", list(pool), pool, [], {})
+        self.assertEqual(order, ["c", "a", "b"])
+        self.assertFalse(evidence["transferred"])
+
+    def test_selection_scope_requires_readable_toggle_and_full_selection(self):
+        state = dict(view="editor", bound_raster=True, angle_pair=[[20, 10], [62, 10]],
+                     capability=dict(visible="source"), items={"s": "MenuItem Selection @50,10",
+                     "t": "MenuItem Transparent selection @32,88", "a": "MenuItem Select all @20,30"})
+        self.assertIsNone(ensemble.selection_step(state, []))
+        state["transparency"] = "On"
+        self.assertEqual(ensemble.visual_step(state, ["cw"], [])["scope"], "opaque")
+        self.assertIsNone(ensemble.selection_step(state, [dict(scope="opaque")]))
+        state["transparency"] = "Off"
+        self.assertEqual(ensemble.visual_step(state, ["cw"], [])["scope"], "all")
+        state["items"] = {"s": "MenuItem Selection @50,10"}
+        history = [dict(selection_applied=True)]
+        trial = ensemble.visual_step(state, ["ccw", "mirror"], history)
+        self.assertEqual(trial["probe"], ["ccw"])
+        self.assertFalse(trial["final"])
+        state["bound_raster"] = False
+        self.assertIsNone(ensemble.visual_step(state, ["ccw"], history))
+
+    def test_blank_or_unpaired_angle_buttons_are_not_actions(self):
+        rows = [dict(kind="Spinner", text="90", enabled=True, box=[50, 25, 30, 20])]
+        for x in (25, 75):
+            rows.append(dict(kind="Button", name="", enabled=True, box=[x, 50, 25, 25]))
+            self.assertIsNone(ensemble.angle_pair(rows, Image.new("L", (100, 80), 255), lambda r: r["box"][:2]))
+
+    def test_save_copy_needs_unique_label_and_confirmed_pixels(self):
+        state = dict(view="editor", capability=dict(visible="target"), bound_raster=True,
+                     items={"a": "MenuItem Save as @65,24", "b": "MenuItem Save as brush @65,52"})
+        history = [dict(preview_verified=True)]
+        self.assertTrue(ensemble.visual_step(state, ["mirror"], history)["save_copy"])
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], []))
+        state["items"]["b"] = state["items"]["a"]
+        self.assertIsNone(ensemble.visual_step(state, ["mirror"], history))
+
     def test_screening_localized_resources(self):
         import zipfile
         self.assertEqual(ensemble.signal_probe("另存为 水平翻转".encode("utf-16le")), ["geometry", "save"])

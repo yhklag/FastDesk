@@ -118,6 +118,63 @@ def computed_value(row, spec):
         return value if value else abs(value)
 
 
+def insertion_requirement(goal, header):
+    """Extract a named relative position without looking at a proposed plan or output."""
+    if not goal or not header or len(header) > 80:
+        return
+    labels = [s for s in header if re.fullmatch(r"[^\W\d][\w.-]{0,31}", s)]
+    if not labels:
+        return
+    anchor = r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, sorted(labels, key=len, reverse=True))) + r")(?![A-Za-z0-9_])"
+    name = r"([^\W\d][\w.-]{0,31})"
+    add = r"\s*(?:紧接|添加|插入|新增|增加|放置|加入|放入)\s*(?:一列|新的?|整数|小数|数值|结果|计算|名为|列|\s){0,8}\s*"
+    matches = set()
+    for pattern, offset in ((anchor + r"\s*列?\s*之?后" + add + name, 1),
+                            (anchor + r"\s*列?\s*之?前" + add + name, 0),
+                            (anchor + r"\s*(?:和|与)\s*" + anchor + r"\s*之间" + add + name, 1)):
+        for match in re.finditer(pattern, goal):
+            parts = match.groups()
+            label = parts[-1]
+            if any(header.count(s) != 1 for s in parts[:-1]):
+                raise ValueError("Ambiguous reference column")
+            index = header.index(parts[0]) + offset
+            if len(parts) == 3 and header.index(parts[1]) != index:
+                raise ValueError("Nonadjacent insertion anchors")
+            matches.add((label, index))
+    for m in re.finditer(r"(?i)\b(?:insert|place|add)\s+(?:column\s+)?" + name
+                         + r"\s+(?:immediately\s+)?(after|before)\s+(?:column\s+)?" + anchor, goal):
+        if header.count(m[3]) != 1:
+            raise ValueError("Ambiguous reference column")
+        matches.add((m[1], header.index(m[3]) + int(m[2].lower() == "after")))
+    if len(matches) > 1:
+        raise ValueError("Multiple requested positions for one table")
+    if matches:
+        label, index = matches.pop()
+        if label in header:
+            raise ValueError("Duplicate requested column")
+        return label, index
+
+
+def column_layout_matches(goal, original, delivered):
+    """Compare the on-disk header to the original instruction, independent of audit.rows."""
+    if not original or not delivered:
+        return False
+    if not separator(original[0]) or not goal:
+        return True
+    header = fields(original[0])
+    try:
+        required = insertion_requirement(goal, header)
+    except ValueError:
+        return False
+    if not required:
+        return True
+    label, index = required
+    expected = header[:index] + [label] + header[index:]
+    return (fields(delivered[0]) == expected and all(
+        separator(row) == separator(original[0]) and len(fields(row)) == len(expected) for row in delivered
+    ))
+
+
 def computed_rows(goal, lines, table, ids, spec):
     """Copy raw CSV fields unchanged except for the verified fixed-point result."""
     calc = spec["compute"]
@@ -594,6 +651,20 @@ def derive(goal, texts, sizes):
             if not isinstance(filters, dict):
                 raise ValueError("Malformed constraints")
             resolve_joins(tables, filters, keys)
+            placements = {}
+            for n, table in tables.items():
+                if groups[n] or not table or not separator(texts[n][0]):
+                    continue
+                required = insertion_requirement(goal, table[0])
+                if required:
+                    label, index = required
+                    calc = filters.get(n, {}).get("compute")
+                    if (not isinstance(calc, dict) or calc.get("name") != label
+                            or type(calc.get("insert")) is not int):
+                        raise ValueError("Missing named insertion after parsing the goal")
+                    if calc["insert"] != index + 1:
+                        placements[n] = dict(proposed=calc["insert"], required=index + 1)
+                        calc["insert"] = index + 1
             keep, adjusted = check_records(tables, filters, groups)
             output = {n: computed_rows(goal, texts[n], tables[n], keep[n], spec)
                       for n, spec in filters.items() if "compute" in spec}
@@ -621,6 +692,7 @@ def derive(goal, texts, sizes):
                 keep=keep,
                 rows=output,
                 headers_adjusted=adjusted,
+                placements_adjusted=placements,
                 blocks={n: g for n, g in groups.items() if g},
                 images=images,
                 audio=audio,

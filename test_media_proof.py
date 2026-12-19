@@ -110,6 +110,31 @@ class MediaProofTests(unittest.TestCase):
                     self.assertEqual(audit["rows"]["x"], [source["x"][0] + sep + "-3.5",
                                                            source["x"][1] + sep + "2.7"])
 
+    def test_repair_relative_position_and_check_header_against_goal(self):
+        lines = ["id,start,finish,tint", "x,3,8,P", "y,2,9,Q"]
+        goal = "在 finish 后紧接整数列 elapsed，原列均保留"
+        spec = dict(header=1, **{"and": []}, compute=dict(expr=["-", 3, 2], name="elapsed", insert=5))
+        with patch.object(proof.discovery, "decide", return_value=dict(filters={"x": spec})):
+            audit = proof.derive(goal, {"x": lines}, {})
+        self.assertEqual(audit["placements_adjusted"], {"x": {"proposed": 5, "required": 4}})
+        expected = ["id,start,finish,elapsed,tint", "x,3,8,5,P", "y,2,9,7,Q"]
+        self.assertEqual(audit["rows"]["x"], expected)
+        self.assertTrue(proof.column_layout_matches(goal, lines, expected))
+        for wrong in (["id,start,finish,tint,elapsed", "x,3,8,P,5"], expected[:1] + ["x,3,8,P"],
+                      ["id,start,tint,elapsed,finish", "x,3,P,5,8"]):
+            self.assertFalse(proof.column_layout_matches(goal, lines, wrong))
+
+    def test_anchors_use_whole_labels_and_reject_conflicts(self):
+        header = ["area", "rate", "category"]
+        for text in ("在 rate 后插入列 cost", "在 category 前增加整数列 cost", "在 rate 和 category 之间新增 cost",
+                     "add cost immediately after rate", "insert column cost before category"):
+            with self.subTest(text=text):
+                self.assertEqual(proof.insertion_requirement(text, header), ("cost", 2))
+        self.assertIsNone(proof.insertion_requirement("在 taxrate 后插入列 cost", header))
+        for bad in ("在 rate 后增加列 cost，在 area 后增加列 cost", "在 area 与 category 之间新增 cost"):
+            self.assertFalse(proof.column_layout_matches(bad, [",".join(header)], ["area,rate,cost,category"]))
+        self.assertFalse(proof.column_layout_matches("在 rate 前增加列 cost", ["rate,rate"], ["cost,rate,rate"]))
+
     def test_compute_is_bounded_and_never_accepts_code_or_free_text(self):
         source = {"x": ["id,value", "a,1", "b,4"]}
         invalid = [{"replace": 2, "expr": expr} for expr in (

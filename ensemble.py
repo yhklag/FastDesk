@@ -8,6 +8,8 @@ from pathlib import Path
 import discovery
 import proof
 import soundaction
+import audiomenu
+import savesurface
 import skillstore
 import studio
 import trialedit
@@ -167,7 +169,8 @@ def signal_probe(data):
     """Extract hints locally from a bounded executable sample. No loading or execution."""
     sample = data.lower().replace(b"\0", b"")
     tokens = {
-        "geometry": (b"rotate left", b"rotate right", b"rotate 90", b"flip horizontal", b"rotate clockwise", b"rotate counter", b"mirror horizontally"),
+        "geometry": (b"rotate left", b"rotate right", b"rotate 90", b"flip horizontal", b"rotate clockwise", b"rotate counter",
+                     b"mirror horizontally", b"flip vertically", b"mirror vertically", b"rotate 180"),
         "save": (b"save as", b"save image", b"save file", b"save changes", b"saveas", b"ctrl+s"),
         "waveform": (b"reverse audio", b"invert phase", b"swap channels", b"reverse selection", b"invert polarity"),
         "multiline": (b"scintilla", b"richedit50w", b"richedit20w"),
@@ -265,6 +268,11 @@ def responsive_order(name, choices, pool, failures, learned):
                            for versions in learned.get("capabilities", {}).values()
                            for formats in versions.values() for ext, stats in formats.items() if ext in group)
     if not seen and not failures:
+        # For first contact require both editing and persistence vocabulary, never a save string alone.
+        if group is not TEXT_EXTENSIONS and any({signal, "save"} <= set(pool[k].get("signals", [])) for k in choices):
+            ordered = sorted(choices, key=lambda k: not (verified_output(name, k, pool, learned)
+                             or {signal, "save"} <= set(pool[k].get("signals", []))))
+            return ordered, dict(seek=signal, transferred=False, failures=[], static_pair=True)
         return choices, None
 
     def weight(key):
@@ -996,6 +1004,8 @@ def dismiss_notice(proc, root, h, bridge):
 def view_key(pid, hwnd, data):
     # An unchanged bitmap can mask an expanded menu or a newly enabled command.
     identity = [pid, hwnd, data["frame_key"], data["view"], data["title"], data["size"], data["items"]]
+    if data.get("transparency"):
+        identity.append(data["transparency"])
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -1217,6 +1227,11 @@ def screen(app, bridge, out, idx, cache):
             if src.suffix.lower() in RASTER:
                 data["disabled_edits"] = sorted({op for r in rows if r["kind"] == "MenuItem"
                                                  and not r["enabled"] and (op := canvas_control(r["name"]))})
+                if raster_path(rows, out / "delivery" / n):
+                    data["bound_raster"] = True
+                    data["transparency"] = transparency(rows)
+                    if pair := angle_pair(rows, im, lambda r: seek.center(h, r)):
+                        data["angle_pair"] = pair
                 if project_title(src, title):
                     data["project"] = True
     data["key"] = view_key(p.pid, h, data)
@@ -1649,6 +1664,73 @@ def project_title(path, title):
     return len(names) == 1 and names[0].casefold() != path.suffix.casefold()
 
 
+def raster_path(rows, path):
+    return sum(r["kind"] == "Text" and r["enabled"] and r["name"].casefold() == str(path).casefold()
+               for r in rows) == 1
+
+
+def angle_pair(rows, frame, center):
+    """Ground opposing arc arrows by a visible 90 degree input. A trial still needs pixel evidence."""
+    spins = [r for r in rows if r["kind"] == "Spinner" and r["enabled"]
+             and re.fullmatch(r"90(?:[.,]0+)?°?", r.get("text") or "")]
+    if len(spins) != 1:
+        return
+    sx, sy = center(spins[0])
+    pair = []
+    for row in rows:
+        if row["kind"] != "Button" or not row["enabled"] or row["name"] or row.get("help"):
+            continue
+        x, y = center(row)
+        w, h = row["box"][2:]
+        if not (16 <= min(w, h) and max(w, h) <= 96 and 0 < y-sy < 2*h
+                and abs(x-sx) < 2*w and w//2 <= x <= frame.width-w//2 and y <= frame.height-h//2):
+            continue
+        a, b = round(.4*w), round(.4*h)
+        icon = np.asarray(frame.crop((x-a, y-b, x+a, y+b)).convert("L"))
+        ink = (icon < 110).astype(np.uint8)
+        u, v, iw, ih = cv2.boundingRect(ink)
+        if min(iw, ih) < 9 or not .8 < iw/ih < 1.25:
+            continue
+        shape = cv2.resize(ink[v:v+ih, u:u+iw], (16, 16), interpolation=cv2.INTER_NEAREST)
+        if .18 < shape.mean() < .58 and shape[6:10, 6:10].mean() < .15:
+            pair.append((x, y, shape))
+    if len(pair) != 2:
+        return
+    (x, y, left), (u, v, right) = sorted(pair, key=lambda p: p[0])
+    if (x < sx < u and abs(x+u-2*sx) < 5 and abs(y-v) < 3
+            and np.mean(left != right[:, ::-1]) < .14 and np.mean(left != right) > .09
+            and left[:8, :6].sum() > left[8:, :6].sum() + 5):
+        return [[x, y], [u, v]]
+
+
+def transparency(rows):
+    values = [r.get("toggleState") for r in rows if r["kind"] == "MenuItem" and r["enabled"]
+              and re.fullmatch("transparent selection|透明选择|透明选区", r["name"], re.I)]
+    return values[0] if len(values) == 1 else None
+
+
+def selection_step(state, history, exporting=False):
+    """Use whole-selection scope only if the menu exposes the required operation."""
+    def item(names):
+        keys = [k for k, v in state["items"].items() if re.fullmatch(r"(?i)MenuItem (" + names + r") @\d+,\d+", v)]
+        return keys[0] if len(keys) == 1 else None
+
+    if exporting:
+        key = item("selection to file|export selection|save selection as|导出选区|选区另存为")
+        if key and not any(e.get("commit") for e in history):
+            return dict(actions=[["click", key]], expect="Export verified selection", commit=True, save_copy=True)
+    elif key := item("select all|全选"):
+        toggle = item("transparent selection|透明选择|透明选区")
+        if toggle and state.get("transparency") == "On" and not any(e.get("scope") == "opaque" for e in history):
+            return dict(actions=[["click", toggle]], expect="Preserve opaque pixels", scope="opaque")
+        if not toggle or state.get("transparency") == "Off":
+            return dict(actions=[["click", key]], expect="Select complete raster", scope="all")
+        return
+    menu = item("selection|select|选择|选区")
+    if menu and not (history and history[-1].get("scope") == "inspect"):
+        return dict(actions=[["click", menu]], expect="Inspect selection scope", scope="inspect")
+
+
 def visual_step(state, ops, history):
     """Search the observed menu graph from the last visually confirmed orientation."""
     info = state.get("capability", {})
@@ -1685,12 +1767,24 @@ def visual_step(state, ops, history):
         elif re.fullmatch(r"(?:convert to )?gr[ae]y ?scale|转为灰度", leaf):
             moves["gray"] = key
     if info["visible"] == "target":
+        if (state.get("bound_raster") and not info.get("occluded")
+                and any(e.get("selection_applied") for e in history)
+                and any(e.get("preview_verified") and e.get("angle_trial") for e in history)):
+            if choice := selection_step(state, history, exporting=True):
+                return choice
         if state.get("project") or any(e.get("commit") for e in history):
             exports = [k for k, v in state["items"].items()
                        if re.fullmatch(r"(?i)(Button|MenuItem) (export|导出)(?:\.\.\.|…) @\d+,\d+", v)]
             if len(exports) == 1 and not info.get("occluded") and any(e.get("preview_verified") for e in history):
                 return dict(actions=[["click", exports[0]]], expect="Export verified preview",
                             commit=True, export_copy=True)
+        if (state.get("bound_raster") and not info.get("occluded") and not state.get("project")
+                and any(e.get("preview_verified") for e in history) and not any(e.get("commit") for e in history)):
+            copies = [k for k, v in state["items"].items()
+                      if re.fullmatch(r"(?i)(Button|MenuItem) (save as|另存为)(?:\.\.\.|…)? @\d+,\d+", v)]
+            if len(copies) == 1:
+                return dict(actions=[["click", copies[0]]], expect="Verify saved image copy",
+                            commit=True, save_copy=True)
         if save and not state.get("project") and not any(e.get("commit") for e in history):
             return dict(actions=[["click", save]], expect="Save verified preview", commit=True)
         # An unchanged delivery after a shortcut is negative evidence, even when the preview is right.
@@ -1736,6 +1830,16 @@ def visual_step(state, ops, history):
         return
     # A disabled transform on a verified raster may need an active selection.
     needed = ops[len(current):] if ops[:len(current)] == current else ops
+    if (needed and needed[0] in ("cw", "ccw", "half") and state.get("angle_pair") and state.get("bound_raster")
+            and not info.get("occluded") and not any(e.get("angle_trial") and not e.get("preview_verified")
+                                                    for e in history)):
+        if not any(e.get("selection_applied") for e in history):
+            if choice := selection_step(state, history):
+                return choice
+        else:
+            first = "ccw" if needed[0] == "ccw" else "cw"
+            return dict(actions=[["click", "arc"]], angle_trial=first, probe=current + [first],
+                        expect=first, final=orientation(current + [first]) == goal)
     if (needed and needed[0] in state.get("disabled_edits", []) and not info.get("occluded")
             and not any("ctrl+a" in e.get("actions", []) for e in history)
             and any(re.match(r"(?i)MenuItem (select|选择) @", s) for s in state["items"].values())):
@@ -2475,18 +2579,26 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             return current
         waveform = (request.get("matched") == "wave_table"
                     and data.get("capability", {}).get("waveform", {}).get("lanes"))
-        if data.get("single_track") or waveform:
+        audio_menu = request.get("matched") == "audio_menu"
+        if audio_menu:
+            previous = log["steps"][n][:-1]
+            start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
+            if not audiomenu.propose(data, log["audit"]["audio"][n], previous[start:]):
+                raise ValueError("Unbound menu operation")
+        if data.get("single_track") or waveform or audio_menu:
             if h != base or target(p, base) != h or changed(work / n, prior):
                 raise ValueError("Stale audio track")
             ops = log["audit"]["audio"][n]
             channel = soundaction.single_channel(ops)
             whole = ["invert"] if channel else ops
-            if waveform:
+            if audio_menu:
+                audiomenu.edit(app, bridge, work / n, whole, event)
+            elif waveform:
                 waveview.edit_wave(app, bridge, work / n, whole, event)
             else:
                 trackview.edit_track(app, bridge, work / n, whole, event, cache[n] / "Music")
             if channel:
-                if not event.get("export_verified"):
+                if not (event.get("export_verified") or event.get("save_verified")):
                     raise ValueError("Missing audio export")
                 event["retained_channel"] = channel
             return None
@@ -2513,7 +2625,8 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             if current[3]["key"] != data["key"]:
                 event.update(after=current[3]["key"], actions=["refresh after notice"])
                 return current
-    if request.get("export_copy") or request.get("select_canvas"):
+    if (request.get("export_copy") or request.get("select_canvas") or request.get("save_copy")
+            or request.get("angle_trial") or request.get("scope")):
         ops = log.get("audit", {}).get("images", {}).get(n)
         previous = log["steps"][n][:-1]
         start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
@@ -2521,7 +2634,27 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         if (h != base or target(p, base) != base or not proposal or request != dict(proposal, matched="visual")
                 or changed(work / n, prior) or work != out / "delivery"):
             raise ValueError("Stale raster proposal")
-        if request.get("export_copy"):
+        if request.get("scope"):
+            label, x, y, kind, _ = items[str(moves[0][1])]
+            rows = bridge.call(base)["rows"]
+            if (not raster_path(rows, work / n) or data.get("transparency") != transparency(rows)
+                    or not any(r["kind"] == kind and r["enabled"] and r["name"] == label
+                               and seek.center(base, r) == (x, y) for r in rows)):
+                raise ValueError("Changed selection menu")
+            event["scope"] = request["scope"]
+            if event["scope"] == "all":
+                event["selection_applied"] = True
+        if request.get("angle_trial"):
+            rows = bridge.call(base)["rows"]
+            frame = roam.render(p, base)
+            pair = angle_pair(rows, frame, lambda r: seek.center(base, r))
+            if (not raster_path(rows, work / n) or pair != data["angle_pair"]
+                    or not picture_bound(out / "inputs" / n, frame, request["probe"][:-1])):
+                raise ValueError("Changed selection or angle control")
+            event["angle_trial"] = direction = request["angle_trial"]
+            x, y = pair[direction == "cw"]
+            items = dict(items, arc=(direction, x, y, "Button", None))
+        if request.get("export_copy") or request.get("save_copy"):
             label, x, y, kind, _ = items[str(moves[0][1])]
             rows = bridge.call(base)["rows"]
             if (not any(r["kind"] == kind and r["enabled"] and r["name"] == label
@@ -2529,6 +2662,12 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                     or (data.get("project") and not project_title(work / n, gui.GetWindowText(base)))
                     or not picture_bound(out / "inputs" / n, roam.render(p, base), ops)):
                 raise ValueError("Changed export preview")
+            if request.get("save_copy"):
+                if not raster_path(rows, work / n):
+                    raise ValueError("Changed image path")
+                savesurface.export(app, bridge, work / n, ops, event,
+                                   lambda: event["actions"].append(click(app, base, items, moves[0][1])))
+                return None
             event["actions"].append(click(app, base, items, moves[0][1]))
             export_raster(app, work / n, prior, ops, bridge, event)
             return None
@@ -4098,6 +4237,8 @@ def run(tmp, x, port):
                     return ex.submit(dict, matched="audio_track", expect="Verify timeline selection and export")
                 if state.get("single_clip"):
                     return ex.submit(dict, matched="audio_clip", expect="Verify clip edits and export")
+                if audiomenu.propose(state, objective["expected_audio"], history):
+                    return ex.submit(dict, matched="audio_menu", expect="Verify selected audio and effect receipts")
                 proposal = soundaction.propose(state, objective["expected_audio"], history)
                 if not proposal and state.get("capability", {}).get("waveform", {}).get("lanes"):
                     if (not history and state["capability"]["waveform"].get("visible") == "source"

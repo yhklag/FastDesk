@@ -433,7 +433,9 @@ def check_copies(out, trace, names, original):
                 expected = audit.get("rows", {}).get(n) or ensemble.selection(
                     rows, audit["keep"][n], bool(audit["filters"][n].get("sort"))
                 )
-                ok = after.stat().st_size <= 16384 and after.read_text("utf-8-sig").splitlines() == expected
+                actual = after.read_text("utf-8-sig").splitlines() if after.stat().st_size <= 16384 else []
+                ok = (actual == expected and ensemble.proof.column_layout_matches(
+                    trace.get("goal", ""), rows, actual))
             elif n in audit.get("images", {}):
                 ok = ensemble.proof.image_matches(before, after, audit["images"][n])
             elif n in audit.get("audio", {}):

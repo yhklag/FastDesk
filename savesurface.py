@@ -1,0 +1,133 @@
+"""Handle an image Save As with a separate, format-only prompt."""
+
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+
+import win32gui as gui
+
+import proof
+import relay
+import roam
+import seek
+
+
+def _format_button(rows, labels, suffix):
+    """Accept a format chooser, never a generic confirmation or an overwrite."""
+    allowed = {"format", "格式", suffix.casefold(), "ok", "确定", "cancel", "取消"}
+    words = [s.strip().casefold() for s in labels]
+    texts = [r["name"].strip().casefold() for r in rows if r["kind"] == "Text"]
+    buttons = [r for r in rows if r["kind"] == "Button" and r["enabled"]]
+    ok = [r for r in buttons if r["name"].casefold() in ("ok", "确定")]
+    if any(b["name"].casefold() not in ("ok", "确定", "cancel", "取消", "close", "关闭") for b in buttons):
+        raise ValueError("Unexpected format action")
+    if (texts not in (["format"], ["格式"]) or words.count(suffix.casefold()) != 1
+            or texts[0] not in words or not set(words) <= allowed
+            or any(r["kind"] in ("Edit", "Document", "CheckBox", "RadioButton") or r.get("write") for r in rows)
+            or len(ok) != 1 or not any(r["name"].casefold() in ("cancel", "取消") for r in buttons)):
+        raise ValueError("Ambiguous image format prompt")
+    return ok[0]
+
+
+def _output(requested):
+    """The selected extension can be appended to the full file name."""
+    folder = requested.parent
+    if folder.resolve() != folder or folder.is_junction() or folder.is_symlink():
+        raise ValueError("Changed export directory")
+    files = list(folder.iterdir())
+    names = (requested.name, requested.name + requested.suffix)
+    if (len(files) != 1 or files[0].name not in names or files[0].resolve() != files[0]
+            or not files[0].is_file() or files[0].is_symlink() or files[0].stat().st_nlink != 1):
+        raise ValueError("Ambiguous image export")
+    return files[0]
+
+
+def export(app, bridge, path, ops, event, trigger):
+    """Use an isolated destination after a live, verified canvas edit."""
+    import ensemble as e
+
+    roam.private_desktop()
+    name, proc, root = app
+    path = Path(path)
+    source = path.parent.parent / "inputs" / name
+    if (name != path.name or not path.is_absolute() or path.parent.name != "delivery"
+            or path.suffix.lower() not in e.RASTER or not ops or source.resolve() != source):
+        raise ValueError("Unbound image copy")
+    digest = relay.digest(source)
+
+    def unchanged():
+        if (path.resolve() != path or source.resolve() != source or path.stat().st_nlink != 1
+                or source.stat().st_nlink != 1 or relay.digest(path) != digest or relay.digest(source) != digest):
+            raise ValueError("Changed image binding")
+
+    def owned(w):
+        relay.active(proc, w)
+        if (w == root or gui.GetWindow(w, 4) != root or roam.pid(root) != proc.pid
+                or gui.IsWindowEnabled(root) or not gui.IsWindowEnabled(w) or e.target(proc, root) != w):
+            raise ValueError("Unbound image save dialog")
+
+    def popup(previous):
+        for _ in range(50):
+            time.sleep(.07)
+            if proc.poll() is not None:
+                break
+            windows = [w for w in roam.handles(proc) if w not in (root, previous) and gui.GetWindow(w, 4) == root]
+            if len(windows) == 1 and not gui.IsWindowEnabled(root):
+                owned(windows[0])
+                return windows[0]
+        raise ValueError("Missing image save dialog")
+
+    unchanged()
+    relay.active(proc, root)
+    if e.target(proc, root) != root or not e.picture_bound(source, roam.render(proc, root), ops):
+        raise ValueError("Changed image preview")
+    trigger()
+    h = popup(root)
+    if gui.GetClassName(h) != "#32770":
+        frame = roam.render(proc, h)
+        rows = bridge.call(h)["rows"]
+        button = _format_button(rows, [label for label, _, _ in e.ocr(frame)], path.suffix)
+        owned(h)
+        unchanged()
+        if e.frame_delta(frame, roam.render(proc, h)):
+            raise ValueError("Changed image format prompt")
+        e.point(proc, h, *seek.center(h, button))
+        event["format_verified"] = path.suffix
+        h = popup(h)
+    time.sleep(.2)
+    owned(h)
+    if (gui.GetClassName(h) != "#32770" or not re.fullmatch(
+            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出)", gui.GetWindowText(h))):
+        raise ValueError("Unexpected image file picker")
+    controls = roam.children(h)
+    field = roam.file_edit(h, controls)
+    buttons = [b for b, kind, num, _ in controls if kind == "Button" and num == 1 and gui.IsWindowEnabled(b)
+               and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出")]
+    if not field or len(buttons) != 1 or not gui.IsChild(h, field) or roam.pid(field) != proc.pid:
+        raise ValueError("Ambiguous image destination")
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
+        staged = Path(folder) / name
+        roam.replace(field, str(staged))
+        owned(h)
+        unchanged()
+        if (not gui.IsChild(h, buttons[0]) or roam.pid(buttons[0]) != proc.pid or not gui.IsWindowEnabled(buttons[0])
+                or not gui.IsChild(h, field) or relay.native.read_value(field, 512) != str(staged)
+                or staged.resolve() != staged or any(staged.parent.iterdir())):
+            raise ValueError("Unconfirmed image export path")
+        event["export_path_verified"] = True
+        gui.PostMessage(buttons[0], 245, 0, 0)
+        for _ in range(55):
+            time.sleep(.08)
+            if gui.IsWindowEnabled(root) and not gui.IsWindowVisible(h) and any(staged.parent.iterdir()):
+                break
+        else:
+            raise ValueError("Incomplete image export")
+        output = _output(staged)
+        if not e.completed_save(proof.image_matches, source, output, ops) or output != _output(staged):
+            raise ValueError("Unexpected exported pixels")
+        unchanged()
+        os.replace(output, path)
+        event.update(export_verified=True, appended_extension=output != staged,
+                     staged=True, written=True, saved_digest=relay.digest(path))
