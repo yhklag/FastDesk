@@ -20,6 +20,7 @@ import skillstore
 import studio
 import trialedit
 import trackview
+import trackbind
 import waveview
 
 HISTORY = studio.HISTORY | {"gifcam", "gmic-qt", "graphicsgale", "imagine", "krita", "pencil2d", "vieas"}
@@ -173,7 +174,7 @@ def rank_candidates(pool, name, suggestions, memory):
 
 def signal_probe(data):
     """Extract hints locally from a bounded executable sample. No loading or execution."""
-    sample = data.lower().replace(b"\0", b"")
+    sample = data.lower().replace(b"\0", b"").replace(b"&", b"")
     tokens = {
         "geometry": (b"rotate left", b"rotate right", b"rotate 90", b"flip horizontal", b"rotate clockwise", b"rotate counter",
                      b"mirror horizontally", b"flip vertically", b"mirror vertically", b"rotate 180"),
@@ -185,6 +186,11 @@ def signal_probe(data):
         tokens["waveform"] += (b"waveform",)
     local = {"geometry": ("垂直翻转", "水平翻转", "向左旋转"), "save": ("另存为", "保存图像"),
              "waveform": ("交换声道", "反转极性")}
+    if b"save as" in sample and any(all(s in sample for s in pair) for pair in
+                                     ((b"rotate left", b"rotate right"), (b"flip horizontal", b"flip vertical"))):
+        tokens["axes_menu"] = (b"save as",)
+    if b"import audio" in sample and b"waveform" in sample and b"export wav" in sample:
+        tokens.update(track_io=(b"import audio",), export=(b"export wav",))
     return [label for label, words in tokens.items() if any(w in sample for w in words)
             or any(w.encode(codec) in data for w in local.get(label, ()) for codec in ("utf8", "utf-16le"))]
 
@@ -196,9 +202,12 @@ def buffer_signals(path, meta):
     with zipfile.ZipFile(path) as z:
         member = discovery.zip_member(z, meta, 260 << 20)
         with z.open(member.as_posix()) as f:
-            sample = f.read(4 << 20).lower().replace(b"\0", b"")
+            sample = f.read(4 << 20).lower().replace(b"\0", b"").replace(b"&", b"")
     if not any(term in sample for term in (b"save as", b"ctrl+s", b"saveas")):
         return set()
+    if (b"dragqueryfile" in sample and b"getcommandlinew" in sample
+            and (b"richedit" in sample or b"scintilla" in sample)):
+        return {"multiline", "native_buffer", "save", "file_buffer"}
     if b"msftedit.dll" in sample and b"richedit" in sample:
         return {"multiline", "native_buffer"}
     if b"scintilla" in sample or b"richedit" in sample:
@@ -311,7 +320,7 @@ def responsive_order(name, choices, pool, failures, learned):
     # A project-format conflict can recur across media families. Transfer only the remedy,
     # then require export evidence from the new application, not an old gesture.
     prefer_export = group is not TEXT_EXTENSIONS and ("wrong_type" in failures or any(
-        stats.get("evidence", {}).get("wrong_type") for versions in learned.get("capabilities", {}).values()
+        set(stats.get("evidence", {})) & {"wrong_type", "preview_blocked"} for versions in learned.get("capabilities", {}).values()
         for formats in versions.values() for suffix, stats in formats.items() if suffix in RASTER | {".wav"}))
     # Treat two distinct unsuccessful releases as a tie-breaker, not a ban on other applications.
     misses = [stats.get("evidence", {}) for versions in learned.get("capabilities", {}).values()
@@ -330,6 +339,8 @@ def responsive_order(name, choices, pool, failures, learned):
         accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
         editor = re.search(r"(?i)\b(?:image|photo|raster|audio|sound|wave) editor\b", pool[key].get("desc", ""))
         menu = "menu" in hints and (signal in hints or bool(accessible) or bool(editor))
+        if (group is RASTER and pair and "axes_menu" in hints) or (fmt == ".wav" and "track_io" in hints):
+            return 5
         if group is RASTER and pair and "context_edit" in hints:
             return 4
         return int(pair) + 2 * menu
@@ -340,7 +351,8 @@ def responsive_order(name, choices, pool, failures, learned):
                 hints = pool[k].get("signals", [])
                 if verified_output(name, k, pool, learned):
                     return 4
-                return 2 * ("multiline" in hints and "save" in hints) + ("native_buffer" in hints)
+                return (2 * ("multiline" in hints and "save" in hints) + ("native_buffer" in hints)
+                        + 0.5 * ("file_buffer" in hints))
             return sorted(choices, key=buffer_priority, reverse=True), dict(
                               seek="native_buffer", transferred=False, failures=[])
         if group is not TEXT_EXTENSIONS and any(map(media_hint, choices)):
@@ -360,10 +372,13 @@ def responsive_order(name, choices, pool, failures, learned):
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
             if not re.search(r"(?i)\b" + re.escape(fmt[1:]) + r"\b", pool[key]["desc"]):
                 return -1
+        if group is not TEXT_EXTENSIONS and media_hint(key) == 5:
+            # A complete transform / save-as pair is stronger than a generic export label.
+            return 7.5
         if prefer_export and "export" in signals and (signal in signals or "menu" in signals):
             return 7
         if group is TEXT_EXTENSIONS and "multiline" in signals and "save" in signals:
-            return 4 + int("native_buffer" in signals) + int(shared)
+            return 4 + int("native_buffer" in signals) + int(shared) + int("file_buffer" in signals)
         if group is TEXT_EXTENSIONS and "native_buffer" in signals:
             return 3
         if group is not TEXT_EXTENSIONS and media_hint(key) >= 2:
@@ -502,7 +517,7 @@ def scan_vocabulary(stream):
         if "save" in signals and signals.intersection(("geometry", "waveform")):
             break
         tail = block[-128:]
-    return [k for k in ("geometry", "save", "waveform", "multiline") if k in signals]
+    return [k for k in ("geometry", "save", "waveform", "multiline", "axes_menu", "track_io", "export") if k in signals]
 
 
 def screen_release(path, d, probe=False):
@@ -706,7 +721,7 @@ def prepare(cache, pool, goals):
     hints = cache / "signals.json"
     if signals and not hints.exists() and not hints.is_symlink():
         with hints.open("x", encoding="utf8") as stream:
-            json.dump(signals, stream)
+            json.dump(dict(signals, schema=2), stream)
     return dict(available=len(pool), rounds=rounds, fetch=results,
                 wall=round(time.monotonic() - started, 3))
 
@@ -745,9 +760,12 @@ def choose(cache, goal, names, exclude, memory, additional=None):
                     or (any(Path(n).suffix.lower() == ".wav" for n in names) and appropriate("samples.png", pool[k]))):
                 try:
                     extra.update(resource_signals(package_path, pool[k]))
+                    # Old digest caches predate paired capabilities. Refresh in memory only.
+                    if hints.get("schema") != 2 or not isinstance(labels, list):
+                        extra.update(screen_release(package_path, pool[k], probe=True))
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
-            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export", "context_edit")
+            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export", "context_edit", "axes_menu", "track_io", "file_buffer")
                                   if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
@@ -1296,7 +1314,9 @@ def screen(app, bridge, out, idx, cache):
         data["single_clip"] = True
     if not dialog and Path(n).suffix.lower() == ".wav" and trackview.single_track(rows, out / "delivery" / n):
         data["single_track"] = True
-    if media_entry or data.get("single_clip") or data.get("single_track"):
+    if not dialog and Path(n).suffix.lower() == ".wav" and trackbind.matches(rows, out / "delivery" / n, im):
+        data["bound_mix"] = True
+    if media_entry or data.get("single_clip") or data.get("single_track") or data.get("bound_mix"):
         data["loaded_document"] = n
     # A custom DirectWrite surface can return a completely blank client bitmap.
     # Offer a read-only preview for explicitly supplied small plain inputs only.
@@ -2472,7 +2492,7 @@ def completed_save(check, original, path, ops):
             after = path.stat()
             if ok and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
                 return True
-        except (OSError, EOFError, wave.Error):
+        except (OSError, EOFError, SyntaxError, wave.Error):
             time.sleep(0.08)
     return False
 
@@ -2812,13 +2832,15 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
             if not audio_menu.propose(data, log["audit"]["audio"][n], previous[start:]):
                 raise ValueError("Unbound menu operation")
-        if data.get("single_track") or waveform or audio_menu:
+        if data.get("single_track") or data.get("bound_mix") or waveform or audio_menu:
             if h != base or target(p, base) != h or changed(work / n, prior):
                 raise ValueError("Stale audio track")
             ops = log["audit"]["audio"][n]
             channel = soundaction.single_channel(ops)
             whole = ["invert"] if channel else ops
-            if audio_menu:
+            if data.get("bound_mix"):
+                trackbind.edit(app, bridge, work / n, whole, event)
+            elif audio_menu:
                 audio_menu.edit(app, bridge, work / n, whole, event)
             elif waveform:
                 waveview.edit_wave(app, bridge, work / n, whole, event)
@@ -3576,6 +3598,15 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                     with lock:
                         rows = bridge.call(h)["rows"]
                     if media:
+                        if delivery.suffix.lower() == ".wav" and any(
+                                r["kind"] == "Text" and re.match(r"(?i)imported\s", r["name"]) for r in rows):
+                            # A project may announce an import before repainting both lanes.
+                            # Never duplicate a clip just because the visual evidence is still missing.
+                            if trackbind.matches(rows, delivery, roam.render(p, h)):
+                                probe["bound_mix"] = True
+                                return h
+                            probe["pending_mix"] = True
+                            continue
                         if delivery.suffix.lower() == ".wav" and soundaction.single_clip(rows, delivery):
                             probe["single_clip"] = True
                             return h
@@ -3959,6 +3990,14 @@ def focus_child(p, h):
     return hwnd
 
 
+def probe_room(name, attempts, elapsed, proven=False):
+    """Leave room for the actual edit and independent readback before worker shutdown."""
+    costs = [(e["ended"] - e["started"]) / 1000 for e in attempts
+             if e["name"] == name and e.get("error") and "ended" in e]
+    reserve = 6 if proven else 10 + min(12, sum(costs[-3:]) / max(1, len(costs[-3:])))
+    return elapsed + reserve <= 120
+
+
 def exploration_budget(history, used, limit, precision=False):
     """Return the next per-input cap and the reason for any change."""
     if precision and limit < 32:
@@ -4191,7 +4230,9 @@ def run(tmp, x, port):
             bridge_tool = panels.Bridge(building.result())
             params = {}
             if fmt in RASTER | {".wav"} or n in texts:
-                params = dict(delivery=work / n, probe=item, retry_import=bool(stats.get("evidence", {}).get("binding")))
+                evidence = stats.get("evidence", {})
+                params = dict(delivery=work / n, probe=item,
+                              retry_import=bool(evidence.get("binding") and not evidence.get("import_pending")))
             try:
                 try:
                     h = load_window(p, n, bridge_tool, out / "inputs" / n if n in pictures else None, **params)
@@ -4223,6 +4264,11 @@ def run(tmp, x, port):
                 with attempts_lock:
                     if candidate != k and candidate in reserved:
                         continue
+                    elapsed = time.perf_counter() - start_at
+                    if not probe_room(n, log["attempts"], elapsed, verified_output(n, candidate, pool, memory)):
+                        log.setdefault("budgets", []).append(dict(name=n, elapsed=round(elapsed, 2),
+                                                                 reason="reserve edit and readback", previous=last))
+                        raise ValueError("Step budget exhausted")
                     reserved.add(candidate)
                     item = dict(name=n, id=candidate, version=str(pool[candidate]["version"]),
                                 signals=pool[candidate].get("signals", []), started=seek.ms(start_at))
@@ -4599,6 +4645,8 @@ def run(tmp, x, port):
                     current = dict(state, branch_feedback=detour)
                     return ex.submit(timed, "model", n, predict, n, current, objective, history)
             if objective.get("expected_audio"):
+                if state.get("bound_mix"):
+                    return ex.submit(dict, matched="bound_mix", expect="Verify routing, source length and PCM export")
                 if state.get("single_track"):
                     return ex.submit(dict, matched="audio_track", expect="Verify timeline selection and export")
                 if state.get("single_clip"):
@@ -4798,7 +4846,8 @@ def run(tmp, x, port):
                     editor = selected[n]
                     failure = str(e)[:100]
                     if (isinstance(e, soundaction.ProjectRate) and (n, editor) not in project_rates
-                            and e.rate in (44100, 48000, 96000) and states[n][3].get("single_clip")
+                            and e.rate in (44100, 48000, 96000)
+                            and (states[n][3].get("single_clip") or states[n][3].get("bound_mix"))
                             and n in log.get("audit", {}).get("audio", {}) and not changed(work / n, prior[n])):
                         project_rates[n, editor] = e.rate
                         log["runs"].append(dict(name=n, editor=editor, replan="match project clock",
@@ -4815,8 +4864,9 @@ def run(tmp, x, port):
                             failure = str(retry_error)[:100]
                     # Retry a proved edit once on a fresh document when the modal disrupted visual confirmation.
                     if ((n, editor) not in redraw_retry and failure in ("Changed image preview",
-                            "Missing post-dialog preview", "Unverified context edit", "Changed image context")
-                            and not changed(work / n, prior[n]) and log["steps"][n]):
+                            "Missing post-dialog preview", "Unverified context edit", "Changed image context",
+                            "No audio menu transition", "No audio submenu", "Unverified native canvas effect")
+                            and not changed(work / n, working_digest[n]) and log["steps"][n]):
                         redraw_retry.add((n, editor))
                         log["runs"].append(dict(name=n, editor=editor, replan="rebind after redraw", reason=failure))
                         try:

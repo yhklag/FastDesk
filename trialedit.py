@@ -81,7 +81,20 @@ def selection_signal(app, path):
         raise ValueError("Unexpected disk change during selection")
     changes = engine.frame_delta(before, selected)
     residual = engine.frame_delta(before, final)
-    return dict(selection_delta=changes, residual=residual, selection_feedback=selection_restored(changes, residual))
+    result = dict(selection_delta=changes, residual=residual, selection_feedback=selection_restored(changes, residual))
+    # Refreshes can swamp a short first line. Re-probe a larger selection on the same focused copy.
+    if (not result["selection_feedback"] and changes.get("percent") and residual.get("percent")
+            and not residual.get("window_changed") and not changes.get("window_changed")):
+        before = capture("ctrl+home")
+        selected = capture("ctrl+a")
+        final = capture("ctrl+home")
+        if path.read_bytes() != original:
+            raise ValueError("Unexpected disk change during selection")
+        changes = engine.frame_delta(before, selected)
+        residual = engine.frame_delta(before, final)
+        result.update(retry_delta=changes, retry_residual=residual,
+                      selection_feedback=selection_restored(changes, residual))
+    return result
 
 
 def probe(app, rows, path):

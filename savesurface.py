@@ -6,6 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import win32file
 import win32gui as gui
 
 import proof
@@ -42,6 +43,19 @@ def _output(requested):
             or not files[0].is_file() or files[0].is_symlink() or files[0].stat().st_nlink != 1):
         raise ValueError("Ambiguous image export")
     return files[0]
+
+
+def _writer_closed(path):
+    """An editor may re-enable its window while its encoder is still writing."""
+    try:
+        handle = win32file.CreateFile(str(path), win32file.GENERIC_READ, win32file.FILE_SHARE_READ,
+                                      None, win32file.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
+    except win32file.error as exc:
+        if exc.winerror in (2, 32, 33):
+            return False
+        raise
+    handle.Close()
+    return True
 
 
 def resume_picker(app, bridge, path, picker, log):
@@ -121,7 +135,10 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
         h = popup(root)
     else:
         h = picker
-    if gui.GetClassName(h) != "#32770":
+    def confirm_format(h):
+        if event.get("format_prompt"):
+            raise ValueError("Repeated image format confirmation")
+        owned(h)
         frame = roam.render(proc, h)
         rows = bridge.call(h)["rows"]
         button = _format_button(rows, [label for label, _, _ in e.ocr(frame)], path.suffix)
@@ -130,7 +147,10 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
         if e.frame_delta(frame, roam.render(proc, h)):
             raise ValueError("Changed image format prompt")
         e.point(proc, h, *seek.center(h, button))
-        event["format_verified"] = path.suffix
+        event.update(format_verified=path.suffix, format_prompt=True)
+
+    if gui.GetClassName(h) != "#32770":
+        confirm_format(h)
         h = popup(h)
     time.sleep(.2)
     owned(h)
@@ -162,15 +182,26 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
             raise ValueError("Unconfirmed image export path")
         event["export_path_verified"] = True
         gui.PostMessage(buttons[0], 245, 0, 0)
+        followup = None
         for _ in range(55):
             time.sleep(.08)
+            if not gui.IsWindowVisible(h) and not gui.IsWindowEnabled(root):
+                current = e.target(proc, root)
+                if current not in (root, h, followup) and gui.IsWindowEnabled(current):
+                    confirm_format(current)
+                    event["resumed_after_format"] = True
+                    followup = current
+                    continue
             if (gui.IsWindowEnabled(root) and not gui.IsWindowVisible(h)
-                    and (staged.is_file() or staged.with_name(name + path.suffix).is_file())):
+                    and (staged.is_file() or staged.with_name(name + path.suffix).is_file())
+                    and _writer_closed(_output(staged))):
                 break
         else:
             raise ValueError("Incomplete image export")
+        if followup is not None and (gui.IsWindowVisible(followup) or e.target(proc, root) != root):
+            raise ValueError("Unresolved image format confirmation")
         output = _output(staged)
-        if event.get("preview_obscured"):
+        if event.get("preview_obscured") or followup is not None:
             for _ in range(6):
                 relay.active(proc, root)
                 if gui.IsWindowEnabled(root) and e.picture_bound(source, roam.render(proc, root), ops):

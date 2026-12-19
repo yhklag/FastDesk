@@ -79,6 +79,53 @@ class ImageSaveTests(unittest.TestCase):
             savesurface.export((path.name, None, 11), None, path, ["half"], {}, None, picker=42)
         send.assert_not_called()
 
+    def test_format_after_picker_requires_return_to_verified_document(self):
+        import ensemble
+        from contextlib import ExitStack
+
+        proc = Mock(pid=30)
+        root, picker, options = 1, 2, 3
+        path = self.root / "delivery" / self.target.name
+        for directory in ("inputs", "delivery"):
+            (self.root / directory).mkdir()
+            (self.root / directory / path.name).write_bytes(b"original")
+        bridge = Mock()
+        bridge.call.return_value = {"rows": self.rows}
+        focus = [picker]
+        field = [path.name]
+
+        def click(*args):
+            self.assertEqual(focus[0], options)
+            Path(field[0]).write_bytes(b"encoded")
+            focus[0] = root
+
+        with ExitStack() as stack:
+            def fake(obj, key, value):
+                return stack.enter_context(patch.object(obj, key, **(
+                    {"side_effect": value} if callable(value) else {"return_value": value})))
+
+            for module, key, value in [
+                (savesurface.roam, "private_desktop", None), (savesurface.roam, "pid", 30),
+                (savesurface.roam, "render", None), (savesurface.roam, "file_edit", 5),
+                (savesurface.roam, "children", [(4, "Button", 1, "")]),
+                (savesurface.roam, "replace", lambda _, s: field.__setitem__(0, s)),
+                (savesurface.relay, "active", None), (savesurface.relay.native, "read_value", lambda *_: field[0]),
+                (savesurface.gui, "GetWindow", root), (savesurface.gui, "GetClassName", "#32770"),
+                (savesurface.gui, "GetWindowText", "Save"), (savesurface.gui, "IsChild", True),
+                (savesurface.gui, "IsWindowEnabled", lambda w: w in (4, focus[0])),
+                (savesurface.gui, "PostMessage", lambda *_: focus.__setitem__(0, options)),
+                (savesurface.gui, "IsWindowVisible", lambda w: w == focus[0]),
+                (savesurface.time, "sleep", None), (savesurface.seek, "center", (3, 4)),
+                (ensemble, "target", lambda *_: focus[0]), (ensemble, "picture_bound", True),
+                (ensemble, "frame_delta", False), (ensemble, "ocr", [(s, 0, 0) for s in self.labels]),
+                (ensemble, "completed_save", True), (ensemble, "point", click)
+            ]:
+                fake(module, key, value)
+            event = {}
+            savesurface.export((path.name, proc, root), bridge, path, ["flip"], event, None, picker=picker)
+            self.assertTrue(event["resumed_after_format"] and event["preview_restored"])
+            self.assertEqual(path.read_bytes(), b"encoded")
+
     def test_modified_copy_rejected_before_trigger(self):
         for directory, value in (("inputs", b"original"), ("delivery", b"changed")):
             (self.root / directory).mkdir()

@@ -12,6 +12,36 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_pairs_require_both_axes_or_two_turns_and_save(self):
+        raw = "&Rotate Left 90° Rotate &Right 90° Save &As...".encode("utf-16le")
+        self.assertIn("axes_menu", ensemble.signal_probe(raw))
+        self.assertNotIn("axes_menu", ensemble.signal_probe(b"Rotate right Save as"))
+        self.assertNotIn("track_io", ensemble.signal_probe(b"import audio waveform"))
+        self.assertIn("track_io", ensemble.signal_probe(b"import audio waveform export wav"))
+        pool = {"viewer": dict(desc="Image editor", version="a", signals=["save", "geometry", "context_edit"]),
+                "editor": dict(desc="Image viewer", version="b", signals=ensemble.signal_probe(raw))}
+        self.assertEqual(ensemble.responsive_order("x.png", list(pool), pool, [], {})[0][0], "editor")
+        pool["viewer"]["signals"].append("export")
+        memory = dict(capabilities={"other": {"v": {".wav": dict(evidence={"wrong_type": 1})}}})
+        self.assertEqual(ensemble.responsive_order("x.png", list(pool), pool, [], memory)[0][0], "editor")
+
+    def test_cost_of_failed_probes_reserves_time_for_edit_and_readback(self):
+        slow = [dict(name="a", started=0, ended=8500, error="no binding")] * 3
+        self.assertTrue(ensemble.probe_room("a", slow, 90))
+        self.assertFalse(ensemble.probe_room("a", slow, 110))
+        self.assertTrue(ensemble.probe_room("b", slow, 110))
+        self.assertTrue(ensemble.probe_room("a", slow, 110, proven=True))
+        self.assertFalse(ensemble.probe_room("a", slow, 123, proven=True))
+
+    def test_export_failure_transfers_to_other_media_without_a_blacklist(self):
+        memory = dict(capabilities={"old": {"1": {".png": dict(failed=1, evidence={"preview_blocked": 1})}}})
+        pool = {"a": dict(desc="Sound editor", version="a", signals=["waveform", "save"]),
+                "b": dict(desc="Audio editor", version="b", signals=["waveform", "export"])}
+        order, why = ensemble.responsive_order("x.wav", list(pool), pool, [], memory)
+        self.assertEqual(order, ["b", "a"])
+        self.assertTrue(why["transferred"])
+        self.assertEqual(why["seek"], "export")
+
     def test_verified_part_survives_unrelated_failure_and_candidate_limit(self):
         pool = {str(i): dict(desc="Image editor", bytes=i, version="3", signals=["geometry"]) for i in range(10)}
         pool["9"]["signals"] = []

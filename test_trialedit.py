@@ -13,6 +13,27 @@ import trialedit
 
 
 class ImportTests(unittest.TestCase):
+    def test_selection_refresh_can_only_recover_with_second_reversible_signal(self):
+        refresh = dict(percent=.068, rect=[2, 0, 217, 113])
+        short = dict(percent=.166, rect=[2, 0, 234, 12])
+        large = dict(percent=1.436, rect=[2, 0, 274, 129])
+        for final, expected in [(refresh, True), (large, False)]:
+            with (tempfile.TemporaryDirectory() as d,
+                  patch.object(ensemble.gui, "GetWindowText", return_value="copy.tsv"),
+                  patch.object(ensemble.gui, "IsWindowEnabled", return_value=True),
+                  patch.object(ensemble, "target", return_value=1),
+                  patch.object(ensemble, "focus_child", return_value=1),
+                  patch.object(ensemble, "guarded_input") as send,
+                  patch.object(ensemble.roam, "render"),
+                  patch.object(trialedit.time, "sleep"),
+                  patch.object(ensemble, "frame_delta", side_effect=[short, refresh, large, final])):
+                path = Path(d) / "copy.tsv"
+                path.write_bytes(b"input")
+                result = trialedit.selection_signal((path.name, None, 1), path)
+                self.assertEqual(result["selection_feedback"], expected)
+                self.assertEqual([v.args[1][0] for v in send.call_args_list],
+                                 ["ctrl+home", "shift+end", "ctrl+home", "ctrl+home", "ctrl+a", "ctrl+home"])
+
     def test_ignore_only_disjoint_residual_refresh(self):
         changed = dict(percent=0.31, rect=[368, 67, 1248, 760])
         outside = dict(percent=0.79, rect=[24, 127, 188, 520])

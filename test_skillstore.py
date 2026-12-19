@@ -12,6 +12,19 @@ import stagebench
 
 
 class SkillStoreTests(unittest.TestCase):
+    def test_failed_export_keeps_preview_and_unconfirmed_import_distinct(self):
+        t = self.trace
+        t["attempts"].append(dict(name="s.wav", id="other", error="Unconfirmed input binding after import",
+                                  version="2", **{"import": {"path_verified": True}}))
+        t["steps"][self.name] = [dict(preview_verified=True)]
+        t["runs"] = [dict(name=self.name, editor="artist", error="Dialog save failed")]
+        t["passed"] = False
+        skillstore.update(self.path, t, {})
+        c = skillstore.load(self.path)["capabilities"]
+        self.assertEqual(c["artist"]["1.0"][".bmp"]["evidence"]["preview_blocked"], 1)
+        self.assertEqual(c["other"]["2"][".wav"]["evidence"]["import_pending"], 1)
+        self.assertNotIn("Private", self.path.read_text("utf8"))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

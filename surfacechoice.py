@@ -14,8 +14,8 @@ import studio
 
 
 _EFFECTS = {
-    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|rotate right 90 degrees|向右旋转\s*90°?|右へ90度回転",
-    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|rotate left 90 degrees|向左旋转\s*90°?|左へ90度回転",
+    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|rotate right 90(?:°| degrees)|向右旋转\s*90°?|右へ90度回転",
+    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|rotate left 90(?:°| degrees)|向左旋转\s*90°?|左へ90度回転",
     "half": r"rotate (?:image )?(?:by )?180(?:°| degrees)|旋转\s*180°?|180度回転",
     "flip": r"(?:flip|mirror) vertical(?:ly)?|上下翻转|垂直翻转|上下反転",
     "mirror": r"(?:flip|mirror) horizontal(?:ly)?|左右翻转|水平翻转|左右反転",
@@ -25,11 +25,102 @@ _AS = r"(?:save(?: image)? as|另存为|別形式で保存|名前を付けて保
 _INFO = r"(?i)\bEXIF|文件信息|ファイル情報|file info(?:rmation)?"
 
 
+def _native_step(labels, ops, observed):
+    """Match unambiguous enabled image edits and ask the orientation planner for a single move."""
+    import ensemble as e
+
+    commands = {}
+    for label in labels:
+        parts = label.split(" > ")
+        if relay.persist(label) and re.fullmatch(_AS, parts[-1], re.I):
+            commands.setdefault("save", []).append(label)
+        elif (relay.permitted(label) and 2 <= len(parts) <= 3
+              and all(re.fullmatch(r"(?i)image|edit|transform|rotate|flip|图像|编辑|变换|旋转|翻转", s)
+                      for s in parts[:-1])):
+            for op, pattern in _EFFECTS.items():
+                if re.fullmatch(pattern, parts[-1], re.I) or e.canvas_control(parts[-1]) == op:
+                    commands.setdefault(op, []).append(label)
+                    break
+    unique = {op: rows[0] for op, rows in commands.items() if len(rows) == 1}
+    if "save" not in unique:
+        return
+    save = unique.pop("save")
+    # Normalise synonyms only for the planner. Dispatch always uses the live, full label.
+    names = dict(cw="rotate right", ccw="rotate left", half="rotate 180", mirror="flip horizontal", flip="flip vertical")
+    state = dict(view="editor", items={op: "command " + label for op, label in unique.items()},
+                 capability=dict(visible="partial" if observed else "source", observed=observed,
+                                 controls={op: names[op] for op in unique}))
+    step = e.visual_step(state, ops, [])
+    if step and step.get("probe") and step.get("expect") in unique:
+        return unique[step["expect"]], step["probe"], step["final"], save
+
+
+def _native_edit(app, bridge, source, path, ops, event, digest):
+    import ensemble as e
+
+    name, proc, root = app
+
+    def bound():
+        relay.active(proc, root)
+        if (e.present(proc) != [root] or not gui.IsWindowEnabled(root)
+                or not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", gui.GetWindowText(root), re.I)
+                or source.samefile(path) or any(f.resolve() != f or f.stat().st_nlink != 1
+                                               or relay.digest(f) != digest for f in (source, path))):
+            raise ValueError("Changed native canvas binding")
+
+    def dispatch(label):
+        bound()
+        keys = [key for text, key, enabled in relay.menu_paths(proc, root) if text == label and enabled]
+        if len(keys) != 1 or keys[0] is None:
+            raise ValueError("Ambiguous native image command")
+        relay.dispatch(proc, root, (label, keys[0]), bridge)
+        event["actions"].append(label)
+
+    def preview(steps):
+        for _ in range(6):
+            bound()
+            if e.picture_bound(source, roam.render(proc, root), steps):
+                return
+            time.sleep(.08)
+        raise ValueError("Unverified native canvas effect")
+
+    observed = []
+    for _ in range(7):  # at most eight distinct orientations
+        labels = [s for s, key, enabled in relay.menu_paths(proc, root) if enabled and key is not None]
+        step = _native_step(labels, ops, observed)
+        if not step:
+            if not observed:
+                return False
+            raise ValueError("Lost native transform route")
+        if not observed:
+            preview([])
+            event.update(method="canvas_menu", preview_ops=[])
+        label, predicted, final, save = step
+        forecast = dict(before=list(observed), expected=list(predicted), confirmed=False)
+        event.setdefault("forecasts", []).append(forecast)
+        dispatch(label)
+        time.sleep(.07)
+        preview(predicted)
+        forecast["confirmed"] = True
+        event["preview_ops"] = observed = predicted
+        if final:
+            event["preview_verified"] = True
+            savesurface.export(app, bridge, path, ops, event, lambda: dispatch(save))
+            event["pixels_verified"] = True
+            return True
+    raise ValueError("Unresolved native canvas orientation")
+
+
 def propose(state, ops, history):
     refresh = (len(history) == 1 and history[0].get("actions") == [] and history[0].get("after")
                and history[0].get("before") != history[0]["after"])
     if (history and not refresh) or not ops or any(op not in _EFFECTS for op in ops):
         return False
+    if (state.get("view") == "editor" and len(state.get("windows", [])) == 1
+            and state.get("capability", {}).get("visible") in (None, "source") and not state.get("project")):
+        labels = [s[8:] for s in state.get("items", {}).values() if s.startswith("command ")]
+        if _native_step(labels, ops, []):
+            return True
     return palette(state) or inspector(state) or bool(
         state.get("try_context") and state.get("view") == "editor" and len(state.get("windows", [])) == 1
         and state.get("capability", {}).get("visible") == "source")
@@ -172,6 +263,8 @@ def edit(app, bridge, path, ops, event):
     original = relay.digest(source)
     aux = [w for w in e.present(proc) if w != root]
     if not aux and path.suffix.lower() == ".png":
+        if _native_edit(app, bridge, source, path, ops, event, original):
+            return
         return _context_edit(app, bridge, source, path, ops, event, None, original)
     if len(aux) == 1 and re.search(_INFO, gui.GetWindowText(aux[0])) and path.suffix.lower() == ".png":
         return _context_edit(app, bridge, source, path, ops, event, aux[0], original)
