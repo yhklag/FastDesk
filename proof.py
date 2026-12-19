@@ -670,6 +670,11 @@ def derive(goal, texts, sizes):
         request["numeric_fields"] = {n: [k for k, v in fields.items() if type(v) is int]
                                      for n, fields in sizes.items()}
         prompt += "\n" + MEDIA_RULES + ("\n" + MEDIA_TABLE if texts else "")
+    # Keep explicit alternatives symbolic so the original files, not the model, select the branches.
+    branch_count = 0 if texts else min(len(sizes), len(re.findall(r"否则|\botherwise\b", goal, re.I)))
+    if branch_count:
+        request["minimum_branches"] = branch_count
+        prompt += "\n目标有明确的备选结果，按 minimum_branches 至少为这些媒体返回完整的 when、then、else，不得直接代入当前尺寸或采样数据。"
     conditional = set()
     failures = []
     for attempt in range(2):
@@ -721,11 +726,18 @@ def derive(goal, texts, sizes):
                         if set(ops) != {"when", "then", "else"} or not isinstance(ops["when"], list):
                             raise ValueError("Malformed condition")
                         met = media_condition(ops["when"], sizes, tables, groups, filters, keep)
+                        other = ops["else"] if met else ops["then"]
+                        if kind == "audio":
+                            audio_ops(other, sizes[n]["channels"])
+                        else:
+                            image_ops(other)
                         branches[n] = dict(when=ops["when"], met=met)
                         ops = ops["then"] if met else ops["else"]
                     elif n in conditional:
                         raise ValueError("Retry dropped media condition")
                     target[n] = audio_ops(ops, sizes[n]["channels"]) if kind == "audio" else image_ops(ops)
+            if len(branches) < branch_count:
+                raise ValueError("Missing explicit alternative in media goal")
             if set(tables) - set(keep) or set(sizes) - set(images) - set(audio):
                 raise ValueError("Missing independent rule for supplied input")
             return dict(
@@ -746,7 +758,7 @@ def derive(goal, texts, sizes):
             reason = str(exc) if type(exc) is ValueError and re.fullmatch(r"[A-Za-z0-9 ,.-]{1,80}", str(exc)) else type(exc).__name__
             failures.append(reason)
             request.update(invalid=reason, previous=answer)
-            if conditional:
+            if conditional or branch_count:
                 request["repair"] = ("保留条件和两个分支。逐项核对数据源，表格条件只能引用 tables，"
                                      "媒体条件只能引用 numeric_fields 对应文件的具名属性，缺少依据时不要猜测。")
     raise ValueError("Cannot validate model constraints: " + failures[-1])

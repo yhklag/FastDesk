@@ -16,7 +16,7 @@ class Panel {
         foreach (var kind in new [] { ControlType.Edit, ControlType.Document, ControlType.Button,
             ControlType.Text, ControlType.ListItem, ControlType.TreeItem, ControlType.DataItem,
             ControlType.TabItem, ControlType.MenuItem, ControlType.Custom, ControlType.Spinner,
-            ControlType.RadioButton, ControlType.CheckBox, ControlType.SplitButton })
+            ControlType.RadioButton, ControlType.CheckBox, ControlType.SplitButton, ControlType.ComboBox })
             filter.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, kind));
         filter.Add(new PropertyCondition(AutomationElement.IsPasswordProperty, true));
         var cache = new CacheRequest();
@@ -26,6 +26,7 @@ class Panel {
             AutomationElement.ProcessIdProperty, AutomationElement.NativeWindowHandleProperty,
             AutomationElement.IsValuePatternAvailableProperty, ValuePattern.IsReadOnlyProperty,
             ValuePattern.ValueProperty, RangeValuePattern.ValueProperty, TogglePattern.ToggleStateProperty,
+            SelectionItemPattern.IsSelectedProperty, ExpandCollapsePattern.ExpandCollapseStateProperty,
             AutomationElement.IsInvokePatternAvailableProperty,
             AutomationElement.IsSelectionItemPatternAvailableProperty, AutomationElement.HelpTextProperty,
             AutomationElement.IsKeyboardFocusableProperty, AutomationElement.HasKeyboardFocusProperty})
@@ -53,7 +54,10 @@ class Panel {
                 var rw=e.GetCachedPropertyValue(ValuePattern.IsReadOnlyProperty,true);
                 var write=rw is bool && !(bool)rw && (kind=="Edit" || kind=="Document");
                 int id=nodes.Count;
-                rows.Add(new {id,kind,name,box,text,write,toggleState,hwnd=c.NativeWindowHandle,
+                var selected=e.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty,true) as bool?;
+                var state=e.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty,true);
+                string expandState=state is ExpandCollapseState ? state.ToString() : null;
+                rows.Add(new {id,kind,name,box,text,write,toggleState,selected,expandState,hwnd=c.NativeWindowHandle,
                     enabled=c.IsEnabled,focused=c.HasKeyboardFocus,focusable=c.IsKeyboardFocusable,
                     help=c.HelpText,invoke=e.GetCachedPropertyValue(AutomationElement.IsInvokePatternAvailableProperty),
                     select=e.GetCachedPropertyValue(AutomationElement.IsSelectionItemPatternAvailableProperty)});

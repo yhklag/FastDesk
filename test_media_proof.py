@@ -337,6 +337,24 @@ class MediaProofTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dropped media condition"):
                 proof.derive("", {}, sizes)
 
+    def test_repair_omitted_conditions_and_check_both_arms(self):
+        sizes = {"photo": dict(width=100), "clip": dict(kind="audio", channels=2)}
+        flat = dict(images={"photo": ["cw"]}, audio={"clip": ["swap"]})
+        rule = {"when": ["photo", "width", ">", 90], "then": ["swap"], "else": ["reverse"]}
+        good = dict(images={"photo": {"when": ["clip", "channels", "==", 2], "then": ["cw"], "else": ["flip"]}},
+                    audio={"clip": rule})
+        with patch.object(proof.discovery, "decide", side_effect=[flat, good]) as model:
+            audit = proof.derive("若双声道则右转，否则上下翻。若宽逾90则换声道，否则倒放。", {}, sizes)
+        self.assertEqual(len(audit["branches"]), 2)
+        self.assertEqual(model.call_args.args[1]["minimum_branches"], 2)
+        self.assertEqual(audit["retries"], 1)
+        sizes["photo"]["width"] = 90
+        with patch.object(proof.discovery, "decide", return_value=good):
+            self.assertEqual(proof.derive("", {}, sizes)["audio"]["clip"], ["reverse"])
+            rule["then"] = ["unknown"]
+            with self.assertRaises(ValueError):
+                proof.derive("", {}, sizes)
+
     def test_unknown_media_fields_have_safe_errors(self):
         sizes = {"picture": dict(width=33, height=19)}
         self.assertTrue(proof.media_condition(["picture", "width", ">", ["picture", "height"]],

@@ -7,6 +7,9 @@ from pathlib import Path
 
 import discovery
 import proof
+import pcmroute
+import soundchoice
+import surfacechoice
 import soundaction
 import audiomenu
 import soundpopup
@@ -186,6 +189,23 @@ def signal_probe(data):
             or any(w.encode(codec) in data for w in local.get(label, ()) for codec in ("utf8", "utf-16le"))]
 
 
+def buffer_signals(path, meta):
+    """Prefer standard text controls only when the package also exposes save commands."""
+    if path.suffix != ".zip":
+        return set()
+    with zipfile.ZipFile(path) as z:
+        member = discovery.zip_member(z, meta, 260 << 20)
+        with z.open(member.as_posix()) as f:
+            sample = f.read(4 << 20).lower().replace(b"\0", b"")
+    if not any(term in sample for term in (b"save as", b"ctrl+s", b"saveas")):
+        return set()
+    if b"msftedit.dll" in sample and b"richedit" in sample:
+        return {"multiline", "native_buffer"}
+    if b"scintilla" in sample or b"richedit" in sample:
+        return {"multiline"}
+    return set()
+
+
 def resource_signals(path, meta):
     """Look for UI vocabulary outside a launcher stub, without loading modules."""
     if meta.get("single") or path.suffix != ".zip":
@@ -204,6 +224,8 @@ def resource_signals(path, meta):
                         data = f.read(min(2 << 20, budget))
                     budget -= len(data)
                     raw = data.lower().replace(b"\0", b"")
+                    if re.search(rb"export (?:image|audio|as|selection|picture)|export (?:png|wav)|save a copy", raw):
+                        hints.add("export")
                     if (all(s in raw for s in (b"qmenu", b"qaction", b"qmainwindow"))
                             or all(s in raw for s in (b"createmenu", b"getmenuiteminfow"))):
                         hints.add("menu")
@@ -277,6 +299,16 @@ def responsive_order(name, choices, pool, failures, learned):
                              (TEXT_EXTENSIONS, "buffer_probe", "multiline"))
     seen = any(counts.get("evidence", {}).get(method) for versions in learned.get("capabilities", {}).values()
                for extensions in versions.values() for ext, counts in extensions.items() if ext in group)
+    portable = "native_buffer" if group is TEXT_EXTENSIONS else "verified_menu"
+    shared = any(counts.get("evidence", {}).get(portable) and counts.get("written")
+                 for versions in learned.get("capabilities", {}).values()
+                 for extensions in versions.values() for counts in extensions.values())
+    # A project-format conflict can recur across media families. Transfer only the remedy,
+    # then require export evidence from the new application, not an old gesture.
+    prefer_export = group is not TEXT_EXTENSIONS and ("wrong_type" in failures or any(
+        stats.get("evidence", {}).get("wrong_type") for versions in learned.get("capabilities", {}).values()
+        for formats in versions.values() for suffix, stats in formats.items() if suffix in RASTER | {".wav"}))
+    seen = seen or shared or prefer_export
     if group is RASTER:
         seen = seen or any(stats.get("evidence", {}).get("menu_preview")
                            for versions in learned.get("capabilities", {}).values()
@@ -286,10 +318,15 @@ def responsive_order(name, choices, pool, failures, learned):
         hints = set(pool[key].get("signals", []))
         pair = {signal, "save"} <= hints
         accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
-        menu = "menu" in hints and (signal in hints or bool(accessible))
+        editor = re.search(r"(?i)\b(?:image|photo|raster|audio|sound|wave) editor\b", pool[key].get("desc", ""))
+        menu = "menu" in hints and (signal in hints or bool(accessible) or bool(editor))
         return int(pair) + 2 * menu
 
     if not seen and not failures:
+        if group is TEXT_EXTENSIONS and any("native_buffer" in pool[k].get("signals", []) for k in choices):
+            return sorted(choices, key=lambda k: not (verified_output(name, k, pool, learned)
+                          or "native_buffer" in pool[k].get("signals", []))), dict(
+                              seek="native_buffer", transferred=False, failures=[])
         if group is not TEXT_EXTENSIONS and any(map(media_hint, choices)):
             ordered = sorted(choices, key=lambda k: 6 if verified_output(name, k, pool, learned)
                              else media_hint(k), reverse=True)
@@ -298,7 +335,7 @@ def responsive_order(name, choices, pool, failures, learned):
 
     def weight(key):
         if verified_output(name, key, pool, learned):
-            return 6
+            return 8
         caps = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
         if caps.get(fmt, {}).get("evidence", {}).get("startup"):
             return -2
@@ -306,11 +343,16 @@ def responsive_order(name, choices, pool, failures, learned):
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
             if not re.search(r"(?i)\b" + re.escape(fmt[1:]) + r"\b", pool[key]["desc"]):
                 return -1
+        if prefer_export and "export" in signals and (signal in signals or "menu" in signals):
+            return 7
+        if group is TEXT_EXTENSIONS and "native_buffer" in signals:
+            return 4 + int(shared)
         if group is not TEXT_EXTENSIONS and media_hint(key) >= 2:
-            return 2 + media_hint(key)
+            return 2 + media_hint(key) + int(shared and "menu" in signals)
         return (2 * (signal in signals) + ("save" in signals if "commit" in failures else 0))
 
-    return sorted(choices, key=weight, reverse=True), dict(seek=signal, transferred=seen, failures=list(failures))
+    return sorted(choices, key=weight, reverse=True), dict(seek="export" if prefer_export else signal,
+                                                          transferred=seen, failures=list(failures))
 
 
 def elect(pool, goal, names, learned=None):
@@ -666,15 +708,21 @@ def choose(cache, goal, names, exclude, memory, additional=None):
 
     def screen_package(k):
         try:
-            screen_release(package(cache, pool[k]), pool[k])
+            package_path = package(cache, pool[k])
+            screen_release(package_path, pool[k])
             labels = hints.get(pool[k]["digest"])
             extra = set()
-            if any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names):
+            if any(Path(n).suffix.lower() in TEXT_EXTENSIONS and appropriate(n, pool[k]) for n in names):
                 try:
-                    extra = resource_signals(package(cache, pool[k]), pool[k])
+                    extra.update(buffer_signals(package_path, pool[k]))
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
-            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu")
+            if any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names):
+                try:
+                    extra.update(resource_signals(package_path, pool[k]))
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                    pass
+            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export")
                                   if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
@@ -2025,6 +2073,9 @@ def predict(n, state, effect, history):
         items = {k: v for k, v in items.items() if not re.search(
             r"(?i)page[ -]?flip|shutter glasses|stereo display|slide show|transition effect|rotate view|翻页|放映|眼镜", v
         )}
+    feedback = state.get("branch_feedback", {})
+    if feedback.get("reason") == "incompatible_format":
+        items = {k: v for k, v in items.items() if k not in feedback["avoid"]}
     compact = {k: v for k, v in state.items() if k not in ("vision", "windows")}
     anchors = {k: v for k, v in items.items() if v.startswith("region ")}
     if any(re.search("撤销.*导入|undo.*import", v, re.I) for v in state["items"].values()):
@@ -2054,7 +2105,10 @@ def predict(n, state, effect, history):
             )
         }
     compact["items"] = items
-    if state.get("branch_feedback"):
+    if feedback.get("reason") == "incompatible_format":
+        compact["replan"] = ("保存框只提供错误格式。禁止重复保存或只改扩展名。优先核对当前文件菜单、导出或副本入口，"
+                             "不要重复已完成的变换。未核实编辑效果及目标类型时不得提交。")
+    elif state.get("branch_feedback"):
         compact["replan"] = ("上次路径未带来进展。避免 avoid 编号，prefer 仅为同级未试项，"
                              "必须核对本次目标与当前窗口。没有合适选项时退出该分支再探索。")
     if (
@@ -2693,6 +2747,19 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
     log["steps"][n].append(event)
     if request.get("strategy"):
         event["strategy"] = request["strategy"]
+    if request.get("format_rejected"):
+        if (h == base or request != retryhint.wrong_format(n, data) or target(p, base) != h
+                or gui.GetWindowText(h) != data["title"] or changed(work / n, prior)):
+            raise ValueError("Lost incompatible save dialog")
+        event["format_rejected"] = True
+    if request.get("matched") == "surface_choice":
+        ops = log["audit"]["images"][n]
+        previous = log["steps"][n][:-1]
+        start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
+        if not surfacechoice.propose(data, ops, previous[start:]) or changed(work / n, prior):
+            raise ValueError("Unbound canvas menu")
+        surfacechoice.edit(app, bridge, work / n, ops, event)
+        return None
     if request.get("matched") == "visual":
         event["predicted"] = dict(before=data.get("capability", {}).get("visible"),
                                   after="saved" if request.get("commit") else
@@ -2816,6 +2883,13 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         raise ValueError("No grounded operation")
     if h != base and re.search(r"(?i)trial|licen[cs]e|购买|试用|授权", gui.GetWindowText(h)):
         raise ValueError("Modal licensing prompt")
+    if n in log.get("audit", {}).get("images", {}) or n in log.get("audit", {}).get("audio", {}):
+        previous = log["steps"][n][:-1]
+        start = max((i + 1 for i, e in enumerate(previous) if e.get("editor")), default=0)
+        feedback = retryhint.alternate(n, data, previous[start:], log.get("views", {}))
+        if feedback and any((op == "click" and str(value) in feedback["avoid"])
+                            or (op == "key" and str(value).lower() == "ctrl+s") for op, value in moves):
+            raise ValueError("Incompatible file picker already rejected")
     if data.get("entries"):
         prev = [a for step in log["steps"][n][-2:-1] for a in step["actions"]][-1:]
         for op, choice in moves[:5]:
@@ -3231,8 +3305,11 @@ def framed_preview(a, b):
     for x, y, w, h in sorted(boxes, key=lambda r: r[2]*r[3], reverse=True)[:16]:
         if min(w, h) < 120 or abs(w * a.shape[0] / (h * a.shape[1]) - 1) > 0.025:
             continue
-        for border in (2, 1, 3, 0):
-            patch = b[y+border:y+h-border, x+border:x+w-border]
+        # Selection handles may protrude along one axis. Try the centered original aspect too.
+        inset_x = max(0, (w - round(h * a.shape[1] / a.shape[0])) // 2)
+        inset_y = max(0, (h - round(w * a.shape[0] / a.shape[1])) // 2)
+        for dx, dy in ((2, 2), (1, 1), (3, 3), (0, 0), (inset_x, inset_y)):
+            patch = b[y+dy:y+h-dy, x+dx:x+w-dx]
             # Compare all tiles, not just a repeated motif near the center.
             before = cv2.resize(a, (112, 112), interpolation=cv2.INTER_AREA)
             after = cv2.resize(patch, (112, 112), interpolation=cv2.INTER_AREA)
@@ -4235,7 +4312,7 @@ def run(tmp, x, port):
                     record()
                     continue
             save(n, s)
-            if n in texts or (n in sizes and s[0] == a[2]):
+            if n in texts or (n in sizes and s[0] == a[2]) or (n in pictures and surfacechoice.palette(s[3])):
                 vis[n] = ex.submit(dict)
             else:
                 if loading:
@@ -4364,6 +4441,38 @@ def run(tmp, x, port):
                     state["probe"].get("selection_feedback") or state["probe"].get("confirmed_tab")
                     or state.get("layout_keys") or "commit" in previous))
 
+        def route_audio(n, route):
+            name, proc, base = apps[n]
+            state = states[n][3]
+            desired = log["audit"]["audio"][n]
+            if (states[n][0] != base or target(proc, base) != base or changed(work / n, prior[n])
+                    or not all(soundchoice.propose(state, [op], []) for _, op in route)):
+                raise ValueError("Lost audio route binding")
+            relay.active(proc, base)
+            key = selected[n]
+            event = dict(window=name, before=state["key"], matched="pcm_route", actions=[])
+            log["steps"][n].append(event)
+
+            def perform(path, effect, receipt):
+                if path == work / n:
+                    soundchoice.edit(apps[n], bridge, path, [effect], receipt)
+                    return
+                if n in apps:
+                    previous = apps.pop(n)
+                    if previous[1].poll() is None and roam.pid(previous[2]) == previous[1].pid:
+                        previous[1].terminate()
+                        previous[1].wait(timeout=3)
+                child, _ = start(cache, path.parent.parent, path.parent, pool[key], key, name)
+                try:
+                    root = load_window(child, name, bridge, delivery=path, probe={})
+                    soundchoice.edit((name, child, root), bridge, path, [effect], receipt)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=3)
+
+            pcmroute.execute(work / n, desired, route, perform, event)
+
         def ask(n):
             state = states[n][3]
             objective = log["objectives"][n]
@@ -4373,6 +4482,16 @@ def run(tmp, x, port):
                     break
                 history.append(step)
             history.reverse()
+            if objective.get("expected_audio") or objective.get("expected_pixels"):
+                cancel = retryhint.wrong_format(n, state)
+                if cancel:
+                    if any(e.get("format_rejected") for e in history):
+                        return ex.submit(dict, actions=[], expect="Repeated incompatible destination")
+                    return ex.submit(dict, cancel)
+                detour = retryhint.alternate(n, state, history, log["views"])
+                if detour:
+                    current = dict(state, branch_feedback=detour)
+                    return ex.submit(timed, "model", n, predict, n, current, objective, history)
             if objective.get("expected_audio"):
                 if state.get("single_track"):
                     return ex.submit(dict, matched="audio_track", expect="Verify timeline selection and export")
@@ -4384,6 +4503,11 @@ def run(tmp, x, port):
                     return ex.submit(dict, matched="audio_popup", expect="Verify native menu and sample selection")
                 if soundreceipt.propose(state, objective["expected_audio"], history):
                     return ex.submit(dict, matched="audio_receipt", expect="Verify new selection and effect log entries")
+                if sizes[n].get("bits") == 16 and sizes[n]["channels"] in (1, 2):
+                    available = [op for op in ("reverse", "invert", "swap") if soundchoice.propose(state, [op], history)]
+                    route = pcmroute.plan(objective["expected_audio"], sizes[n]["channels"], available)
+                    if route:
+                        return ex.submit(dict, matched="pcm_route", route=route)
                 proposal = soundaction.propose(state, objective["expected_audio"], history)
                 if not proposal and state.get("capability", {}).get("waveform", {}).get("lanes"):
                     if (not history and state["capability"]["waveform"].get("visible") == "source"
@@ -4398,6 +4522,8 @@ def run(tmp, x, port):
             if n in texts:
                 return ex.submit(dict, keep=objective.get("keep"))
             if n in pictures:
+                if surfacechoice.propose(state, objective.get("expected_pixels", []), history):
+                    return ex.submit(dict, matched="surface_choice", expect="Verify active canvas and exported pixels")
                 resume = format_prompt(n, state, history)
                 if resume:
                     return ex.submit(dict, resume)
@@ -4479,9 +4605,12 @@ def run(tmp, x, port):
                         )
                         save(n, None)
                         continue
-                    nxt = timed(
-                        "input", n, act, apps[n], states[n], req, bridge, log, out, text_cache, working_digest[n], work
-                    )
+                    if req.get("matched") == "pcm_route":
+                        nxt = timed("input", n, route_audio, n, req["route"])
+                    else:
+                        nxt = timed(
+                            "input", n, act, apps[n], states[n], req, bridge, log, out, text_cache, working_digest[n], work
+                        )
                     if nxt is None and n in log.get("audit", {}).get("images", {}):
                         ops = log["audit"]["images"][n]
                         confirmed = completed_save(proof.image_matches, out / "inputs" / n, work / n, ops)

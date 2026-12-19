@@ -56,3 +56,49 @@ def assess(state, history, views):
     siblings = [k for k, (role, name, u, v) in options.items()
                 if role == kind and counts[name] == 1 and name not in tried and min(abs(x-u), abs(y-v)) <= 6]
     return dict(reason="closed_parent" if closed else "repeated_route", avoid=matches, prefer=siblings)
+
+
+def wrong_format(name, state):
+    """Recognize a file picker offering only incompatible types. Never confirm a destination."""
+    if (state.get("view") != "popup" or not any(w[0] == "#32770" for w in state.get("windows", []))
+            or not re.search(r"(?i)save|project|export|保存|导出|сохран|проект|экспорт", state.get("title", ""))):
+        return {}
+    items = state.get("items", {})
+    masks = {s.casefold() for v in items.values() for s in re.findall(r"\*\.([\w]{1,16})\b", v)}
+    suffix = name.rsplit(".", 1)[-1].casefold()
+    aliases = {"jpg": "jpeg", "tif": "tiff"}
+    if (not masks or any("*.*" in v for v in items.values()) or
+            any(aliases.get(k, k) == aliases.get(suffix, suffix) for k in masks)):
+        return {}
+    cancel = [k for k, v in items.items() if re.fullmatch(r"(?i)Button (?:取消|cancel|отмена) @\d+,\d+", v)]
+    if len(cancel) == 1:
+        return dict(actions=[["click", cancel[0]]], expect="Leave incompatible file picker",
+                    strategy="reject incompatible format", format_rejected=True)
+    return {}
+
+
+def alternate(name, state, history, views):
+    """Bind the rejected command to this editor only and find untried export entrances."""
+    rejected = set()
+    for step in history:
+        before = views.get(step.get("before"), {})
+        if step.get("format_rejected") or wrong_format(name, before):
+            actions = before.get("transition", {}).get("action", [])
+            if actions:
+                rejected.add(actions[-1].casefold())
+    if not rejected:
+        return {}
+    avoid, prefer = [], []
+    for key, item in state.get("items", {}).items():
+        m = re.fullmatch(r"(?:Button|MenuItem|SplitButton|command|ocr) (.+?)(?: @\d+,\d+)?", item)
+        if not m:
+            continue
+        label = m[1].casefold()
+        if label in rejected:
+            avoid.append(key)
+        elif re.search(r"\bexport\b|save a copy|导出|另存副本|экспорт", label):
+            prefer.append(key)
+    if not prefer:
+        prefer = [k for k, v in state.get("items", {}).items() if
+                  re.fullmatch(r"(?i)MenuItem (?:file|文件|файл) @\d+,\d+", v) and k not in avoid]
+    return dict(reason="incompatible_format", avoid=avoid, prefer=prefer)

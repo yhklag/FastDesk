@@ -14,6 +14,22 @@ def trace(*labels):
 
 
 class RetryHintTests(unittest.TestCase):
+    def test_file_type_mismatch_rebinds_only_current_controls(self):
+        pick = dict(view="popup", title="Save project", windows=[["#32770", [600, 440]]],
+                    transition=dict(action=["Save"]), items={"2": "Button Cancel @51,112",
+                                                              "4": "ocr Working (*.draft) @50,125"})
+        cancel = retryhint.wrong_format("work.png", pick)
+        self.assertEqual(cancel["actions"], [["click", "2"]])
+        self.assertFalse(retryhint.wrong_format("work.draft", pick))
+        self.assertFalse(retryhint.wrong_format("work.png", dict(pick, title="Open")))
+        history = [dict(before=1, actions=["Cancel"], format_rejected=True)]
+        state = menu(2, "editor", {"7": "Button Save @30,86", "6": "MenuItem Export @0,4"})
+        self.assertEqual(retryhint.alternate("work.png", state, history, {1: pick}),
+                         dict(reason="incompatible_format", avoid=["7"], prefer=["6"]))
+        pick["items"]["3"] = "ocr Image (*.png) @22,77"
+        self.assertFalse(retryhint.wrong_format("work.png", pick))
+        self.assertFalse(retryhint.alternate("work.png", state, [], {1: pick}))
+
     def test_toggling_parent_hints_at_current_siblings_without_echoing_text(self):
         items = {"0": "MenuItem Private @12,8", "1": "MenuItem Other @75,8", "2": "MenuItem Below @110,38"}
         views = {0: menu(0, "editor", items), 1: menu(1, "editor", {**items, "3": "MenuItem Details @20,45"})}

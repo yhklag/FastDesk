@@ -19,6 +19,7 @@ _CAUSES = {
     "effect": r"canvas|pixels|samples|content transformation|unconfirmed edit",
     "commit": r"readback|mismatch|unexpected text|save|destination",
     "navigation": r"step budget|repeated|progress|grounded|modal",
+    "wrong_type": r"incompatible file picker",
 }
 
 
@@ -27,7 +28,7 @@ def failure_cause(error):
 
 
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
-              "clock_44100", "clock_48000", "clock_96000", "menu_preview"}
+              "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer"}
 
 
 def _count(counts, key):
@@ -102,6 +103,13 @@ def _record(memory, trace, lesson):
         events = trace.get("steps", {}).get(name, [])
         # A previous editor may have saved a wrong file before the switch.
         start = max((i for i, e in enumerate(events) if e.get("editor")), default=0)
+        begin = next((j for j, e in enumerate(events) if e.get("editor") == app), 0)
+        for e in events[begin:]:
+            if e.get("editor") and e["editor"] != app:
+                break
+            if e.get("format_rejected"):
+                _count(counts, "wrong_type")
+                break
         written = final and any(e.get("written") and not e.get("reset_copy") for e in events[start:])
         check = trace.get("checks", {}).get(name, {}).get("ok")
         exhausted = final and trace.get("errors", {}).get(name) == "Step budget exhausted"
@@ -111,6 +119,12 @@ def _record(memory, trace, lesson):
             _count(counts, failure_cause(reason))
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if "menu" in attempt.get("signals", []) and any(
+                    (e.get("native_passes") and e.get("samples_verified")) or
+                    (e.get("preview_verified") and e.get("pixels_verified")) for e in events[start:]):
+                _count(counts, "verified_menu")
+            if "native_buffer" in attempt.get("signals", []) and attempt.get("probe", {}).get("control"):
+                _count(counts, "native_buffer")
             for method in ("plain_text", "layout_keys"):
                 if any(e.get("written") and e.get("verified") and e.get(method) for e in events[start:]):
                     _count(counts, method)

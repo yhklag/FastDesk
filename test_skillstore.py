@@ -30,6 +30,16 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_store_wrong_picker_separately_from_verified_recovery(self):
+        name = self.name
+        self.trace["attempts"][0]["signals"] = ["menu"]
+        self.trace["steps"][name] = [dict(format_rejected=True, actions=["sensitive title"]),
+                                     dict(written=True, preview_verified=True, pixels_verified=True)]
+        history = skillstore.update(self.path, self.trace, {})
+        stats = history["capabilities"]["artist"]["1.0"][".bmp"]
+        self.assertEqual(stats["evidence"], {"verified_menu": 1, "wrong_type": 1})
+        self.assertNotIn("sensitive title", json.dumps(history))
+
     def test_partial_task_transfers_menu_evidence_only_after_pixel_acceptance(self):
         name = self.name
         self.trace.update(passed=False, errors={"other": "not saved"})

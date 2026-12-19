@@ -32,6 +32,17 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(order, ["c", "a", "b"])
         self.assertFalse(evidence["transferred"])
 
+    def test_image_failure_transfers_export_preference_to_audio_without_replaying(self):
+        learned = dict(capabilities={"previous": {"4": {".png": dict(evidence={"wrong_type": 1})}}})
+        pool = {"a": dict(signals=["menu", "waveform", "save"]), "b": dict(signals=["waveform", "export"])}
+        self.assertEqual(ensemble.responsive_order("new.wav", list(pool), pool, [], {})[0], ["a", "b"])
+        ranked, reason = ensemble.responsive_order("new.wav", list(pool), pool, [], learned)
+        self.assertEqual(ranked, ["b", "a"])
+        self.assertEqual(reason["seek"], "export")
+        self.assertNotIn("previous", str(reason))
+        pool["b"]["signals"] = ["export"]
+        self.assertEqual(ensemble.responsive_order("new.wav", list(pool), pool, [], learned)[0], ["a", "b"])
+
     def test_accessible_menu_is_only_a_tiebreaker_until_written(self):
         pool = {k: dict(desc="Accessible audio editor", version="2", signals=s) for k, s in
                 (("a", ["waveform", "save"]), ("b", ["menu"]), ("c", []))}
