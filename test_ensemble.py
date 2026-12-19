@@ -12,6 +12,37 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_tree_navigation_uses_live_menu_and_validates_save(self):
+        state = dict(invokable={"7": "geometry", "3": "save"}, dirty=False,
+                     items={"7": "Button Image @6,8", "3": "Button Save @2,4"})
+        step = ensemble.tree_step(state, ["cw", "flip"], [])
+        self.assertEqual(step["actions"], [["click", "7"]])
+        failed = [dict(actions=["Image"], menu_depth=0)]
+        self.assertFalse(ensemble.tree_step(state, ["cw"], failed)["actions"])
+        state.update(pending_op="cw", dirty=True)
+        self.assertFalse(ensemble.tree_step(state, ["cw"], [])["actions"])
+        state["invokable"]["9"] = "undo"
+        self.assertEqual(ensemble.tree_step(state, ["cw"], [])["actions"], [["click", "3"]])
+        self.assertFalse(ensemble.tree_step(state, ["flip"], [])["actions"])
+        state.update(pending_op=None, checked_ops=["cw"], dirty=False)
+        self.assertEqual(ensemble.tree_step(state, ["cw", "flip"], failed)["expect"], "geometry")
+        self.assertIsNone(ensemble.canvas_control("Rotate View"))
+        self.assertIsNone(ensemble.canvas_control("Save All"))
+        self.assertEqual(ensemble.canvas_control("逆时针 90°"), "ccw")
+
+    def test_feedback_reorders_without_losing_eligible_candidates(self):
+        pool = {"x": {}, "y": {"signals": ["multiline"]}}
+        choices = list(pool)
+        self.assertEqual(ensemble.responsive_order("z.tsv", choices, pool, [], {})[0], choices)
+        order, reason = ensemble.responsive_order("z.tsv", choices, pool, ["selection"], {})
+        self.assertEqual(order, ["y", "x"])
+        self.assertFalse(reason["transferred"])
+        learned = {"capabilities": {"other": {"v": {".csv": {"evidence": {"buffer_probe": 1}}}}}}
+        order, reason = ensemble.responsive_order("z.tsv", choices, pool, [], learned)
+        self.assertEqual(order, ["y", "x"])
+        self.assertTrue(reason["transferred"])
+        self.assertFalse(ensemble.retry_evidence(["z.tsv"], learned))
+
     def test_local_overlay_not_masked_by_distant_cursor(self):
         first = Image.new("RGB", (800, 480), "black")
         panel = first.copy()

@@ -58,9 +58,13 @@ def number(x):
     return Decimal(s)
 
 
-def column(row, i):
+def column(row, i, role="predicate"):
     if type(i) is not int or not 1 <= i <= len(row):
-        raise ValueError("Invalid field")
+        # Include the failing operation and bounds without echoing any table or model text.
+        reason = type(i).__name__
+        if type(i) is int:
+            reason += " below 1" if i < 1 else " above width"
+        raise ValueError(f"Invalid field in {role}, {reason}, width {len(row)}")
     return row[i - 1]
 
 
@@ -85,7 +89,7 @@ def arithmetic(row, expr):
     op, left, right = expr
 
     def operand(x):
-        value = column(row, x) if type(x) is int else x
+        value = column(row, x, "compute") if type(x) is int else x
         if not isinstance(value, str) or ":" in value:
             raise ValueError("Expected a numeric field or literal")
         return number(value)
@@ -196,11 +200,11 @@ def evaluate(tables, rules):
                     raise ValueError("Missing reference field")
                 ids = select(value, seen | {name})
                 keys = {
-                    column(tables[value][i - 1], tail[0])
+                    column(tables[value][i - 1], tail[0], "join target")
                     for i in ids
                     if i > rules[value]["header"]
                 }
-                text = column(row, field)
+                text = column(row, field, "join source")
                 parts = [text] if op == "in" else re.split(r"[\s+,;，、]+", text)
                 return bool(text) and all(v and v in keys for v in parts)
             if tail or op not in ("==", "!=", ">", "<", ">=", "<="):
@@ -209,7 +213,7 @@ def evaluate(tables, rules):
                 left = arithmetic(row, spec["compute"]["expr"])
             elif isinstance(field, list):
                 symbol, a, b = field
-                x, y = number(column(row, a)), number(column(row, b))
+                x, y = number(column(row, a, "left operand")), number(column(row, b, "right operand"))
                 left = {
                     "+": x.__add__,
                     "-": x.__sub__,
@@ -235,11 +239,19 @@ def evaluate(tables, rules):
             by, order, kind = sort
             if order not in ("asc", "desc") or kind not in ("number", "text"):
                 raise ValueError("Invalid ordering")
+            # A numeric sort on a newly appended field has exactly one meaning.
+            # Interior insertions and replacements still use the original column numbers.
+            calc = spec.get("compute")
+            if (kind == "number" and isinstance(calc, dict) and type(by) is int
+                    and type(calc.get("insert")) is int and by == calc["insert"]
+                    and all(len(row) == by - 1 for row in rows)):
+                by = "result"
+                spec["sort"] = [by, order, kind]
 
             def key(i):
                 if by == "result" and kind == "number" and spec.get("compute"):
                     return computed_value(rows[i - 1], spec["compute"])
-                value = column(rows[i - 1], by)
+                value = column(rows[i - 1], by, "sort")
                 return number(value) if kind == "number" else value
 
             ids[head:] = sorted(ids[head:], key=key, reverse=order == "desc")
@@ -528,7 +540,7 @@ def media_condition(condition, sizes, tables, groups, filters, keep, depth=0):
         rows = [tables[field][i - 1] for i in ids if i > filters[field]["header"]]
         if not rows:
             raise ValueError("Empty condition source")
-        results = [compare(column(row, index), op, value) for row in rows]
+        results = [compare(column(row, index, "media condition"), op, value) for row in rows]
         return all(results) if kind == "all" else any(results)
 
     def property_value(name, key):

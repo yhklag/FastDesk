@@ -30,6 +30,16 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_verified_tree_evidence_is_distinct_from_failures(self):
+        step = self.trace["steps"][self.name][0]
+        step.update(checkpoint_pixels=["half"], pixels_verified=True)
+        caps = skillstore.update(self.path, self.trace, self.lesson)["capabilities"]
+        self.assertEqual(caps["artist"]["1.0"][".bmp"]["evidence"], {"tree_checkpoint": 1})
+        self.trace.update(passed=False, errors={self.name: "Pixels mismatch"})
+        self.trace["checks"][self.name]["ok"] = False
+        caps = skillstore.update(self.path, self.trace, self.lesson)["capabilities"]
+        self.assertEqual(caps["artist"]["1.0"][".bmp"]["evidence"]["tree_checkpoint"], 1)
+
     def test_records_verified_routes_only_on_success(self):
         self.trace["steps"][self.name][0].update(verified=True, plain_text=True)
         self.trace["steps"][self.name].append(dict(layout_keys=True, verified=False))

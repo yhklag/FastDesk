@@ -16,7 +16,7 @@ _CAUSES = {
     "startup": r"no editor window|already running|archive|missing runtime",
     "binding": r"binding|unbound|active editor|focus|stale window|another path|stale child|foreign child",
     "selection": r"selection|trial edit|buffer",
-    "effect": r"canvas|pixels|samples|content transformation",
+    "effect": r"canvas|pixels|samples|content transformation|unconfirmed edit",
     "commit": r"readback|mismatch|unexpected text|save|destination",
     "navigation": r"step budget|repeated|progress|grounded|modal",
 }
@@ -24,6 +24,9 @@ _CAUSES = {
 
 def failure_cause(error):
     return next((k for k, rx in _CAUSES.items() if re.search(rx, str(error), re.I)), "other")
+
+
+TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe"}
 
 
 def _count(counts, key):
@@ -52,7 +55,7 @@ def _valid(skills, caps):
                 if set(counts) - {"evidence"} != set(_COUNTS):
                     return False
                 evidence = counts.get("evidence", {})
-                if not isinstance(evidence, dict) or set(evidence) - set(_CAUSES) - {"other", "soft_break", "layout_keys", "plain_text"}:
+                if not isinstance(evidence, dict) or set(evidence) - set(_CAUSES) - {"other"} - TECHNIQUES:
                     return False
                 if any(type(n) is not int or n < 0 for n in [*(counts[k] for k in _COUNTS), *evidence.values()]):
                     return False
@@ -107,6 +110,12 @@ def _record(memory, trace, lesson):
                     _count(counts, method)
             if any(e.get("verified") and e.get("separator") == "shift+enter" for e in events[start:]):
                 _count(counts, "soft_break")
+            if any(e.get("samples_verified") and e.get("confirmed_audio") for e in events[start:]):
+                _count(counts, "menu_undo")
+            if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):
+                _count(counts, "tree_checkpoint")
+            if attempt.get("probe", {}).get("trial") == "verified":
+                _count(counts, "buffer_probe")
             successful.add(app)
         else:
             # Another input could have prevented this editor from even attempting a save.

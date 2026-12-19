@@ -150,6 +150,38 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "undo not verified"):
             self.run_probe()
 
+    def test_undo_retry_requires_exact_probe_and_new_undo_entry(self):
+        self.bad_undo = True
+
+        def send(hwnd, msg, *args):
+            if msg == 0xC6:
+                return bool(self.changes)
+            if msg == 0x304:
+                self.changes.append("alternate undo")
+                self.buffer = self.original
+                return 0
+            return self.send(hwnd, msg, *args)
+
+        with patch.object(ensemble.relay.native, "send", send):
+            result = self.run_probe()
+        self.assertTrue(result["undo_verified"])
+        self.assertEqual(result["undo_retry"], "WM_UNDO")
+        self.assertEqual(self.changes, ["edit", "undo", "alternate undo"])
+        self.assertEqual(self.buffer, self.original)
+
+    def test_partial_undo_cannot_trigger_second_undo(self):
+        def send(hwnd, msg, *args):
+            if msg == 0xC6:
+                return bool(self.changes)
+            result = self.send(hwnd, msg, *args)
+            if msg == 0xC7:
+                self.buffer += "x"
+            return result
+
+        with patch.object(ensemble.relay.native, "send", send), self.assertRaisesRegex(ValueError, "undo not verified"):
+            self.run_probe()
+        self.assertEqual(self.changes, ["edit", "undo"])
+
     def test_refusal_does_not_trigger_undo(self):
         self.refuse = True
         self.assertEqual(self.run_probe()["trial"], "unchanged")

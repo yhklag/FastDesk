@@ -138,6 +138,48 @@ class MediaProofTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof.evaluate(rows, {"data": spec})
 
+    def test_appended_numeric_sort_uses_rounded_result_on_reordered_columns(self):
+        for columns, a, b in ((["label", "x", "y"], 2, 3), (["y", "x", "label"], 2, 1)):
+            records = [dict(label="p", x="2", y="6"), dict(label="q", x="3", y="4"),
+                       dict(label="r", x="1", y="3"), dict(label="s", x="1", y="2")]
+            lines = [",".join(columns)] + [",".join(row[k] for k in columns) for row in records]
+            spec = {"header": 1, "and": [[["-", b, a], ">=", 1]],
+                    "compute": {"expr": ["/", a, b], "insert": 4, "name": "ratio", "places": 2},
+                    "sort": [[4, "desc", "number"]]}
+            with patch.object(proof.discovery, "decide", return_value={"filters": {"x": spec}}) as model:
+                audit = proof.derive("ratio", {"x": lines}, {})
+            model.assert_called_once()
+            self.assertEqual(audit["filters"]["x"]["sort"], ["result", "desc", "number"])
+            self.assertEqual(audit["rows"]["x"], [lines[0] + ",ratio", lines[2] + ",0.75",
+                                                   lines[4] + ",0.50", lines[1] + ",0.33", lines[3] + ",0.33"])
+
+    def test_numeric_sort_alias_does_not_override_or_invent_source_columns(self):
+        rows = {"x": ["id,value", "a,9", "b,3"]}
+        spec = {"header": 1, "and": [], "sort": [2, "asc", "number"],
+                "compute": {"expr": ["-", "10", 2], "insert": 2, "name": "gap"}}
+        with patch.object(proof.discovery, "decide", return_value={"filters": {"x": spec}}):
+            self.assertEqual(proof.derive("gap", rows, {})["keep"]["x"], [1, 3, 2])
+            for field, kind in ((3, "number"), (4, "number"), ("private", "text"), (True, "number")):
+                spec["sort"] = [field, "asc", kind]
+                with self.assertRaisesRegex(ValueError, "Invalid field in sort.*width 2") as captured:
+                    proof.derive("gap", rows, {})
+                self.assertNotIn("private", str(captured.exception))
+            spec["compute"]["insert"] = 3
+            spec["sort"] = [3, "asc", "text"]
+            with self.assertRaisesRegex(ValueError, "Invalid field in sort"):
+                proof.derive("gap", rows, {})
+
+    def test_invalid_reference_reports_context_and_allows_replanning(self):
+        bad = {"header": 1, "and": [[["-", 2, 3], ">", 0]]}
+        good = {"header": 1, "and": [[2, ">", 2]]}
+        with patch.object(proof.discovery, "decide", side_effect=[{"filters": {"x": bad}},
+                                                                {"filters": {"x": good}}]) as model:
+            audit = proof.derive("", {"x": ["id,n", "a,4", "b,1"]}, {})
+        self.assertEqual(audit["keep"], {"x": [1, 2]})
+        self.assertEqual(audit["retries"], 1)
+        self.assertEqual(audit["rejected"], ["Invalid field in right operand, int above width, width 2"])
+        self.assertIn(audit["rejected"][0], model.call_args.args[1]["invalid"])
+
     def test_retry_cannot_drop_failed_input(self):
         bad = {"header": 0, "and": [], "compute": {"replace": 2, "expr": ["/", 1, "0"]}}
         with patch.object(proof.discovery, "decide", side_effect=[{"filters": {"x": bad}}, {}]):

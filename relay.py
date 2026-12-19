@@ -22,6 +22,7 @@ import native
 import panels
 import roam
 import seek
+import soundaction
 
 PAST = horizon.HISTORY | {
     "klogg",
@@ -168,6 +169,8 @@ FORBIDDEN = r"(?i)record|upload|install|camera|device|script|plugin|plug-in|exte
 
 def permitted(path):
     title = seek.label(path.split(" > ")[0])
+    if title in ("audio", "音频"):
+        return bool(soundaction.operation(path))
     return bool(
         title
         in (

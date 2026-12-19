@@ -7,6 +7,7 @@ from pathlib import Path
 
 import discovery
 import proof
+import soundaction
 import skillstore
 import studio
 import trialedit
@@ -140,7 +141,7 @@ def rank_candidates(pool, name, suggestions, memory):
             elif re.search(r"(?i)converter|viewer|filter|combiner|splitter", desc):
                 score -= 5
             if "multiline" in signals:
-                score += 1
+                score += 4 if "save" in signals else 2
         if score == 0 and suffix not in TEXT_EXTENSIONS:
             continue
         if score == 0:
@@ -209,11 +210,29 @@ def retry_evidence(names, learned):
                 for suffix, counts in stats.items():
                     if suffix in family:
                         for cause, count in counts.get("evidence", {}).items():
-                            if cause not in ("other", "soft_break", "layout_keys", "plain_text") and count:
+                            if cause != "other" and cause not in skillstore.TECHNIQUES and count:
                                 reasons[cause] = reasons.get(cause, 0) + count
         if reasons:
             result[n] = reasons
     return result
+
+
+def responsive_order(name, choices, pool, failures, learned):
+    """Re-rank untried programs using portable interaction evidence; never remove candidates."""
+    fmt = Path(name).suffix.casefold()
+    group, method, signal = ((RASTER, "tree_checkpoint", "geometry") if fmt in RASTER else
+                             ({".wav"}, "menu_undo", "waveform") if fmt == ".wav" else
+                             (TEXT_EXTENSIONS, "buffer_probe", "multiline"))
+    seen = any(counts.get("evidence", {}).get(method) for versions in learned.get("capabilities", {}).values()
+               for extensions in versions.values() for ext, counts in extensions.items() if ext in group)
+    if not seen and not failures:
+        return choices, None
+
+    def weight(key):
+        signals = pool[key].get("signals", [])
+        return (2 * (signal in signals) + ("save" in signals if "commit" in failures else 0))
+
+    return sorted(choices, key=weight, reverse=True), dict(seek=signal, transferred=seen, failures=failures)
 
 
 def elect(pool, goal, names, learned=None):
@@ -262,6 +281,8 @@ def elect(pool, goal, names, learned=None):
         if same:
             ranked = list(dict.fromkeys(candidates + ranked))
         limit = 7 if "archive_mb" in data else 5
+        if not same and not proven[n]:
+            ranked, _ = responsive_order(n, ranked, pool, [], learned or {})
         choices[n] = ranked[:limit]
     return dict(choices=choices, key=key, reused=same, count=len(brief))
 
@@ -1062,7 +1083,17 @@ def screen(app, bridge, out, idx, cache):
         data["children"] = [(c, r) for _, c, _, r in roam.children(h)][:12]
     if not dialog and src.suffix.lower() in RASTER | {".wav"} and src.is_file():
         ops = cache.get(("expected", n), ())
-        data["capability"] = canvas_probe(src, im, choices, ops)
+        if src.suffix.lower() in RASTER and im.getcolors(4) is not None:
+            # Composited renderers can expose a valid control tree over a two-colour placeholder.
+            buttons = {r["name"].strip() for r in rows if r["kind"] == "Button" and r["invoke"] and r["enabled"]}
+            data["invokable"] = {k: canvas_control(label) for k, (label, _, _, kind, _) in choices.items()
+                                 if kind == "Button" and label in buttons and canvas_control(label)}
+            data["dirty"] = "*" in title
+            data["frame_key"] = key
+            content = [key, data["items"], data["dirty"]]
+            data["key"] = hashlib.sha256(json.dumps(content).encode()).hexdigest()[:16]
+        else:
+            data["capability"] = canvas_probe(src, im, choices, ops)
     data["windows"] = [(gui.GetClassName(w), list(gui.GetClientRect(w)[2:])) for w in present(p)]
     return h, im, choices, data
 
@@ -1406,6 +1437,76 @@ def row_analogy(state, effect, skills):
 
 def fresh_import(data):
     return any(re.match(r"(?i)^Button (?:撤销|undo).*?(导入|import)", v) for v in data["items"].values())
+
+
+def canvas_control(label):
+    """Map observed controls to effects, distinguishing menus from edits."""
+    leaf = re.sub(r"\s+", " ", label.strip().casefold()).rstrip(" ⏵▶▸>")
+    for op, pattern in (
+        ("cw", r"顺时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?clockwise(?: 90°?)?"),
+        ("ccw", r"逆时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?counter[ -]?clockwise(?: 90°?)?"),
+        ("half", r"(?:旋转\s*180°?|180°?\s*旋转|rotate 180°?)"),
+        ("mirror", r"水平翻转|左右翻转|(?:flip|mirror) horizontal(?:ly)?"),
+        ("flip", r"垂直翻转|上下翻转|(?:flip|mirror) vertical(?:ly)?"),
+        ("gray", r"灰度|转为灰度|(?:convert to )?gr[ae]yscale"),
+        ("save", r"保存(?:文件)?|save(?: file)?"),
+        ("undo", r"撤销|undo"),
+        ("rotation", r"旋转(?:画布|图像)?|rotate(?: canvas| image)?"),
+        ("reflection", r"翻转(?:画布|图像)?|flip(?: canvas| image)?"),
+        ("color", r"色彩|颜色|colou?rs?"),
+        ("geometry", r"画布|图像|变换|canvas|image|transform"),
+    ):
+        if re.fullmatch(pattern, leaf):
+            return op
+
+
+def tree_step(state, ops, history):
+    """Explore a live menu on an unreadable raster, checkpointing each actual edit."""
+    controls = state["invokable"]
+    done = state.get("checked_ops", [])
+    if not ops or done != ops[:len(done)] or len(done) >= len(ops):
+        return dict(actions=[], expect="Unconfirmed canvas progress")
+    target_op = ops[len(done)]
+    branch = ("reflection" if target_op in ("flip", "mirror") else
+              "color" if target_op == "gray" else "rotation")
+    tried = {v for e in history if e.get("menu_depth") == len(done) for v in e["actions"]}
+    if state.get("pending_op"):
+        if state["pending_op"] != target_op or not state["dirty"] or "undo" not in controls.values():
+            return dict(actions=[], expect="Unconfirmed canvas edit")
+        options = ["save"]
+    elif state["dirty"]:
+        return dict(actions=[], expect="Unexpected dirty canvas")
+    else:
+        options = [target_op, branch, "geometry"]
+    for op in options:
+        hits = [k for k, value in controls.items() if value == op
+                and state["items"][k].partition(" ")[2].split(" @")[0] not in tried]
+        if len(hits) == 1:
+            return dict(actions=[["click", hits[0]]], expect=op, matched="tree",
+                        probe=done + [target_op], commit=op == "save")
+    return dict(actions=[], expect="No untried canvas control")
+
+
+def invoke_canvas(app, state, path, choice, bridge):
+    n, proc, root = app
+    h, _, items, data = state
+    label, x, y, kind, _ = items[choice]
+    title = gui.GetWindowText(root)
+    if (h != root or kind != "Button" or path.parent.name != "delivery" or path.name != n
+            or not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1
+            or path.parent.is_junction() or path.parent.is_symlink()
+            or not re.search(r"(?<![\w.])" + re.escape(n) + r"(?![\w.])", title, re.I)
+            or (re.search(r"[\\/]", title) and not bound_copy(title, path))
+            or ("*" in title) != data["dirty"] or target(proc, root) != h):
+        raise ValueError("Canvas binding changed")
+    relay.active(proc, h)
+    snapshot = bridge.call(h)
+    hits = [r for r in snapshot["rows"] if r["kind"] == kind and r["name"].strip() == label
+            and r["invoke"] and r["enabled"] and seek.center(h, r) == (x, y)]
+    if (len(hits) != 1 or not canvas_control(label) or target(proc, root) != h
+            or gui.GetWindowText(root) != title):
+        raise ValueError("Stale canvas button")
+    bridge.call(h, f" {hits[0]['id']} {snapshot['signature']} press")
 
 
 def visual_step(state, ops, history):
@@ -1980,6 +2081,17 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         if request.get("commit"):
             event["commit"] = True
     moves = request.get("actions") or []
+    if n in log.get("audit", {}).get("audio", {}):
+        soundaction.guard(data, log["audit"]["audio"][n], log["steps"][n][:-1], request, event)
+    if "invokable" in data:
+        ops = log.get("audit", {}).get("images", {}).get(n, [])
+        previous = log["steps"][n][:-1]
+        start = max((i + 1 for i, step in enumerate(previous) if step.get("editor")), default=0)
+        if not moves or request != tree_step(data, ops, previous[start:]):
+            raise ValueError("No verified canvas action on blank renderer")
+        event["menu_depth"] = len(data.get("checked_ops", []))
+        event["predicted"] = request["probe"]
+        before_tree = relay.digest(work / n)
     if data.get("removed") and any(str(choice).lower() in ("delete", "backspace") for op, choice in moves):
         raise ValueError("Content already gone")
 
@@ -2066,7 +2178,10 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                 ):
                     raise ValueError("Review destination before commit")
                 event["member_confirmed"] = True
-            click(app, h, items, choice)
+            if "invokable" in data:
+                invoke_canvas(app, s, work / n, str(choice), bridge)
+            else:
+                click(app, h, items, choice)
             if items[str(choice)][3] == "option":
                 event["option_verified"] = label
         elif op == "key":
@@ -2113,13 +2228,14 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             and op == "click" and not relay.persist(label)
         ):
             break
-        time.sleep(0.14)
+        if "invokable" not in data:
+            time.sleep(0.14)
     if event.get("member_confirmed"):
         for _ in range(30):
             if changed(work / n, prior) and zipfile.is_zipfile(work / n):
                 break
             time.sleep(0.12)
-    time.sleep(0.29)
+    time.sleep(0.07 if "invokable" in data else 0.29)
     if (
         h == base
         and event["actions"]
@@ -2143,6 +2259,27 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             im, roam.render(p, h)
         ):
             focus_at(p, h, im, hit, out)
+    if "invokable" in data:
+        done = data.get("checked_ops", [])
+        if request.get("commit"):
+            if not completed_save(proof.image_matches, out / "inputs" / n, work / n, request["probe"]):
+                raise ValueError("Checkpoint pixels violate prediction")
+            done = request["probe"]
+            event.update(checkpoint_pixels=done, saved_digest=hashlib.sha256((work / n).read_bytes()).hexdigest())
+            if done == ops:
+                event["written"] = True
+                return None
+        elif relay.digest(work / n) != before_tree:
+            raise ValueError("Unexpected canvas autosave")
+        after = screen(app, bridge, out, len(log["steps"][n]), cache)
+        fresh = after[3]
+        if after[0] != base or "invokable" not in fresh:
+            raise ValueError("Canvas context changed")
+        fresh["checked_ops"] = done
+        if request["expect"] == request["probe"][-1]:
+            fresh["pending_op"] = request["expect"]
+        observe_change(s, after, event)
+        return after
     if changed(work / n, prior):
         event["written"] = True
         return None
@@ -3025,7 +3162,7 @@ def run(tmp, x, port):
             caps = memory.get("capabilities", {}).get(app, {}).get(str(log["versions"].get(app)), {})
             previous = caps.get(Path(n).suffix.lower(), {}).get("evidence", {})
             if previous:
-                d["prior_failures"] = [k for k in previous if k not in ("soft_break", "plain_text", "layout_keys")]
+                d["prior_failures"] = [k for k in previous if k not in skillstore.TECHNIQUES]
                 d["learned_plain"] = bool(previous.get("plain_text") or previous.get("commit"))
                 d["layout_keys"] = bool(previous.get("layout_keys"))
                 if previous.get("selection") and n in texts:
@@ -3091,7 +3228,13 @@ def run(tmp, x, port):
                 raise
 
         def boot(n, k=None, depth=0):
-            choices = ([k] if k else []) + plan["choices"].get(n, [])
+            choices = plan["choices"].get(n, [])
+            failures = [skillstore.failure_cause(e["error"]) for e in log["runs"]
+                        if e["name"] == n and e.get("error")]
+            if k is None and failures:
+                choices, reason = responsive_order(n, choices, pool, failures, memory)
+                log["runs"].append(dict(name=n, replan=reason, order=choices))
+            choices = ([k] if k else []) + choices
             last = "No compatible desktop editor"
             for candidate in dict.fromkeys(choices):
                 with attempts_lock:
@@ -3227,12 +3370,12 @@ def run(tmp, x, port):
                     vis[n].result()
                 except Exception:
                     pass
-        if len(apps) != len(names):
+        if not apps or (len(apps) != len(names) and (not plan_text or plan_text.exception())):
             record()
             return log
         # Keep reasoning input order invariant under different launch timings.
-        apps = {n: apps[n] for n in names}
-        for n in names:
+        apps = {n: apps[n] for n in names if n in apps}
+        for n in apps:
             f = vis[n]
             data = states[n][3]
             try:
@@ -3325,9 +3468,15 @@ def run(tmp, x, port):
                     break
                 history.append(step)
             history.reverse()
+            if objective.get("expected_audio"):
+                proposal = soundaction.propose(state, objective["expected_audio"], history)
+                if proposal:
+                    return ex.submit(dict, proposal)
             if n in texts:
                 return ex.submit(dict, keep=objective.get("keep"))
             if n in pictures:
+                if "invokable" in state:
+                    return ex.submit(tree_step, state, objective.get("expected_pixels", []), history)
                 if not state["items"] and not state.get("capability", {}).get("visible"):
                     return ex.submit(dict, actions=[], expect="Neither canvas nor editable controls visible")
                 proposal = visual_step(state, objective.get("expected_pixels", []), history)
@@ -3451,7 +3600,9 @@ def learn(trace):
             events=[
                 dict(act=r["actions"], delta=r.get("delta"), written=r.get("written", False),
                      strategy=r.get("strategy"), verified_preview=r.get("preview_verified"),
-                     buffer=r.get("buffer_verified"), disk_reads=r.get("stable_reads"))
+                     buffer=r.get("buffer_verified"), disk_reads=r.get("stable_reads"),
+                     prediction=r.get("predicted_audio") or r.get("predicted"),
+                     confirmed=r.get("checkpoint_pixels") or r.get("confirmed_audio"))
                 for r in steps
                 if not any(r.get(k) for k in ("mismatch", "unchanged", "reset_copy", "error"))
             ],

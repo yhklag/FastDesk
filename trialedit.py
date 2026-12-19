@@ -121,6 +121,14 @@ def probe(app, rows, path):
             if after != " " + before:
                 raise ValueError("Unexpected probe edit")
             send(field, 0xC7)  # EM_UNDO
+            # Some controls implement WM_UNDO but ignore EM_UNDO. Retry only
+            # when our exact insertion remains and a new undo entry exists.
+            if engine.relay.native.read_value(field, 16385) == after and send(field, 0xC6):
+                check_owner()
+                if path.read_bytes() != original or engine.relay.native.read_value(field, 16385) != after:
+                    raise ValueError("Unstable probe state")
+                send(field, 0x304)  # WM_UNDO
+                result["undo_retry"] = "WM_UNDO"
             if engine.relay.native.read_value(field, 16385) != before:
                 raise ValueError("Probe undo not verified")
             result.update(trial="verified", changed=True, undo_verified=True)
