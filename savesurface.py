@@ -98,8 +98,10 @@ def export(app, bridge, path, ops, event, trigger):
         h = popup(h)
     time.sleep(.2)
     owned(h)
-    if (gui.GetClassName(h) != "#32770" or not re.fullmatch(
-            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出)", gui.GetWindowText(h))):
+    title = gui.GetWindowText(h)
+    explicit = re.fullmatch(r"(?i)(?:(?:quick )?export|快速导出|导出)\s+\.?"+re.escape(path.suffix[1:]), title)
+    if gui.GetClassName(h) != "#32770" or not (explicit or re.fullmatch(
+            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出)", title)):
         raise ValueError("Unexpected image file picker")
     controls = roam.children(h)
     field = roam.file_edit(h, controls)
@@ -107,6 +109,10 @@ def export(app, bridge, path, ops, event, trigger):
                and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出")]
     if not field or len(buttons) != 1 or not gui.IsChild(h, field) or roam.pid(field) != proc.pid:
         raise ValueError("Ambiguous image destination")
+    if explicit:
+        if Path(relay.native.read_value(field, 512)).name.casefold() != name.casefold():
+            raise ValueError("Ambiguous export name")
+        event["format_verified"] = path.suffix
     with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
         staged = Path(folder) / name
         roam.replace(field, str(staged))

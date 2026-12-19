@@ -439,7 +439,7 @@ def retain_channel(source, path, channel):
     path.write_bytes(buffer.getvalue())
 
 
-def quantization(source, path, ops):
+def quantization(source, path, ops, *, dither=False):
     """Report a narrow 16-bit roundoff signature, never relax acceptance."""
     import wave
 
@@ -452,7 +452,7 @@ def quantization(source, path, ops):
     channels, frames = meta["channels"], meta["frames"]
     proof.audio_ops(ops, channels)
     reverse = ops.count("reverse") % 2
-    count = 0
+    count = positive = 0
     with wave.open(str(source), "rb") as a, wave.open(str(path), "rb") as b:
         for start in range(0, frames, 16384):
             size = min(16384, frames - start)
@@ -474,6 +474,11 @@ def quantization(source, path, ops):
             if before.min() < -32768 or before.max() > 32767 or np.max(np.abs(before - after)) > 1:
                 return {}
             count += int(np.count_nonzero(before != after))
+            if dither:
+                positive += int(np.count_nonzero(after > before))
+    # Dither is a reason to retry at higher precision, never to accept the file.
+    if (dither and 100 <= count <= frames * channels // 3 and .4 <= positive / count <= .6):
+        return dict(different=count, total=frames * channels, max_lsb=1, bipolar=True)
     if 0 < count <= max(1, frames * channels // 100):
         return dict(different=count, total=frames * channels, max_lsb=1)
     return {}

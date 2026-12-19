@@ -251,6 +251,22 @@ class DepthTests(unittest.TestCase):
             soundaction.repack(self.path, 2)
         self.assertEqual(self.path.read_bytes(), altered)
 
+    def test_balanced_dither_is_a_retry_signal_only(self):
+        values = self.words.copy()
+        values[2::8] = [-748] * (len(values) // 8)
+        values[6::8] = [-750] * (len(values) // 8)
+        self.emit(self.path, values)
+        ops = ["reverse", "reverse"]
+        self.assertFalse(soundaction.quantization(self.source, self.path, ops))
+        self.assertTrue(soundaction.quantization(self.source, self.path, ops, dither=True)["bipolar"])
+        self.assertFalse(proof.audio_matches(self.source, self.path, ops))
+        values[6::8] = [-748] * (len(values) // 8)
+        self.emit(self.path, values)
+        self.assertFalse(soundaction.quantization(self.source, self.path, ops, dither=True))
+        values[2] += 1
+        self.emit(self.path, values)
+        self.assertFalse(soundaction.quantization(self.source, self.path, ops, dither=True))
+
     def test_noise_signature_is_not_a_replacement_for_approval(self):
         swapped = self.words.copy()
         swapped[::2], swapped[1::2] = self.words[1::2], self.words[::2]

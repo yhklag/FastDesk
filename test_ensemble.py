@@ -65,6 +65,14 @@ class EvidenceTests(unittest.TestCase):
         state["items"]["b"] = state["items"]["a"]
         self.assertIsNone(ensemble.visual_step(state, ["mirror"], history))
 
+    def test_late_menu_hints_and_bounded_read(self):
+        import io
+        src = io.BytesIO(b"x" * ((8 << 20)-4) + b"swap channels" + b"x" * (9 << 20) + b"save as")
+        self.assertEqual(ensemble.scan_vocabulary(src), ["save", "waveform"])
+        empty = io.BytesIO(b"x" * (24 << 20) + b"swap channels")
+        self.assertFalse(ensemble.scan_vocabulary(empty))
+        self.assertEqual(empty.tell(), 24 << 20)
+
     def test_screening_localized_resources(self):
         import zipfile
         self.assertEqual(ensemble.signal_probe("另存为 水平翻转".encode("utf-16le")), ["geometry", "save"])
@@ -167,6 +175,53 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(ensemble.visual_step(state, ["mirror"], [dict(actions=["ctrl+a"])]))
         self.assertIsNone(ensemble.visual_step(state, ["half"], []))
         self.assertIsNone(ensemble.visual_step(dict(state, items={}), ["mirror"], []))
+
+    def test_lost_menu_focus_only_resumes_on_its_own_root(self):
+        error = ensemble.gui.error(1400, "SetFocus", "Lost popup")
+        with (patch.object(ensemble, "keyboard", side_effect=error) as send,
+              patch.object(ensemble.gui, "IsWindow", return_value=False),
+              patch.object(ensemble.gui, "IsWindowEnabled", return_value=True),
+              patch.object(ensemble, "target", return_value=5) as active,
+              patch.object(ensemble.relay, "active") as check):
+            self.assertFalse(ensemble.back_out("proc", 5, 12))
+            send.assert_called_once_with("proc", 12, "esc")
+            check.assert_called_once_with("proc", 5)
+            active.return_value = 4
+            with self.assertRaises(ensemble.gui.error):
+                ensemble.back_out("proc", 5, 12)
+            active.return_value = 5
+            send.side_effect = ensemble.gui.error(1400, "PostMessage", "Uncertain input")
+            with self.assertRaises(ensemble.gui.error):
+                ensemble.back_out("proc", 5, 12)
+
+    def test_submenu_spatial_group_replaces_parent_as_action_scope(self):
+        items = {"1": "MenuItem Image @90,15", "2": "MenuItem Size... @174,46",
+                 "3": "MenuItem Image Rotation @174,70", "4": "MenuItem Crop @174,94"}
+        state = dict(view="editor", items=items, capability=dict(visible="source", controls={"3": "Image Rotation"}),
+                     transition=dict(action=["Image"], appeared=["Size...", "Image Rotation", "Crop"]))
+        self.assertEqual(set(ensemble.menu_branch(state)), {"2", "3", "4"})
+        self.assertEqual(ensemble.visual_step(state, ["ccw"], [dict(actions=["Image"])])["actions"], [["click", "3"]])
+        items.update({"5": "MenuItem 90° Clockwise @363,70", "6": "MenuItem 90° Counterclockwise @363,94"})
+        state["transition"] = dict(action=["Image Rotation"], appeared=["90° Clockwise", "90° Counterclockwise"])
+        state["capability"]["controls"].update({"5": "90° Clockwise", "6": "90° Counterclockwise"})
+        self.assertEqual(ensemble.visual_step(state, ["ccw"], [])["actions"], [["click", "6"]])
+        items["7"] = "MenuItem Image Rotation @240,130"
+        self.assertEqual(ensemble.menu_branch(state), {})
+
+    def test_export_extension_requires_a_real_submenu_and_a_verified_preview(self):
+        state = dict(view="editor", tab_format="png", capability=dict(visible="target"),
+                     transition=dict(action=["Export"], appeared=["Quick Export PNG", "Export TIFF"]),
+                     items={"1": "MenuItem Export @70,81", "2": "MenuItem Quick Export PNG @202,105",
+                            "3": "MenuItem Export TIFF @202,81"})
+        history = [dict(preview_verified=True)]
+        self.assertTrue(ensemble.visual_step(state, ["flip"], history)["tab_export"])
+        self.assertIsNone(ensemble.visual_step(state, ["flip"], []))
+        state["tab_format"] = "jpg"
+        self.assertIsNone(ensemble.visual_step(state, ["flip"], history))
+        tab = dict(kind="TabItem", enabled=True, name="Sample")
+        self.assertTrue(ensemble.raster_tab([tab], "Sample — Editor", Path("sample.png")))
+        self.assertFalse(ensemble.raster_tab([tab], "Samples — Editor", Path("sample.png")))
+        self.assertFalse(ensemble.raster_tab([tab, tab], "Sample — Editor", Path("sample.png")))
 
     def test_compound_orientation_can_use_object_then_canvas_controls(self):
         items = {"1": "MenuItem Canvas @10,4", "2": "MenuItem Transform @10,24"}
