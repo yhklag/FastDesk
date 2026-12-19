@@ -38,7 +38,7 @@ def launch(cache, root, info, source, *, extract=None):
     root.mkdir(exist_ok=True)
     home = root / "local"
     home.mkdir()
-    for name in ("Desktop", "Documents", "Pictures", "Downloads"):
+    for name in ("Desktop", "Documents", "Pictures", "Music", "Downloads"):
         (home / name).mkdir()
     env = {
         k: os.environ[k]

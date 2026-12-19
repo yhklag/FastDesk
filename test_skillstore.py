@@ -30,6 +30,18 @@ class SkillStoreTests(unittest.TestCase):
         self.lesson = dict(skills=[dict(origin="artist", rule="核对结果再保存", xy=[31, 42])],
                            hints={name: "raw secret data"})
 
+    def test_partial_task_transfers_menu_evidence_only_after_pixel_acceptance(self):
+        name = self.name
+        self.trace.update(passed=False, errors={"other": "not saved"})
+        self.trace["steps"][name] = [dict(menu_preview=True, preview_verified=True),
+                                     dict(pixels_verified=True, written=True)]
+        for accepted in (False, True):
+            self.trace["checks"][name]["ok"] = accepted
+            data = skillstore.update(self.path, self.trace, self.lesson)
+            self.assertEqual(data["skills"], [])
+            counts = data["capabilities"]["artist"]["1.0"][".bmp"]
+            self.assertEqual(counts["evidence"].get("menu_preview", 0), int(accepted))
+
     def test_remember_only_confirmed_working_clock(self):
         name = "sound.wav"
         attempt = dict(name=name, id="artist", bound=True, clock={"after": {"rate": 48000}})

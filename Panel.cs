@@ -69,6 +69,10 @@ class Panel {
             pattern.SetValue(s);
         } else if (p[4]=="press" && c.ControlType==ControlType.Button) {
             ((InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        } else if (p[4]=="menu" && c.ControlType==ControlType.MenuItem) {
+            ((InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        } else if (p[4]=="expand" && c.ControlType==ControlType.MenuItem) {
+            ((ExpandCollapsePattern)e.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand();
         } else if (p[4]=="select" && (c.ControlType==ControlType.TreeItem ||
                    c.ControlType==ControlType.ListItem || c.ControlType==ControlType.TabItem)) {
             ((SelectionItemPattern)e.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();

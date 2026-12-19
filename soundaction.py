@@ -397,6 +397,8 @@ def guard(state, ops, history, request, event):
     menus = _menus(state)
     moves = request.get("actions", [])
     for kind, key in moves:
+        if kind == "click" and str(key) not in state["items"]:
+            raise ValueError("Unknown audio control ID")
         label = state["items"][str(key)].split(" ", 1)[-1].split(" @")[0] if kind == "click" else key
         if re.search(r"save|export|保存|另存|导出|ctrl\+(?:shift\+)?[se]$", label, re.I):
             if done != ops or len(moves) != 1:
@@ -406,6 +408,35 @@ def guard(state, ops, history, request, event):
                 raise ValueError("Separate and verify each audio content transformation")
             event.update(predicted_audio=op, prior_undo=_undo(menus),
                          prior_wave=state.get("capability", {}).get("waveform", {}).get("visible"))
+
+
+def single_channel(ops):
+    if len(ops) == 1 and re.fullmatch(r"invert:[1-9]\d?", ops[0]):
+        return int(ops[0].split(":")[1])
+
+
+def retain_channel(source, path, channel):
+    """Keep one channel of a verified full-track edit. Copy all other bytes verbatim."""
+    import io
+    import wave
+
+    import numpy as np
+    import proof
+
+    info = proof.audio_info(source)
+    if (not info or not 1 <= channel <= info["channels"] or path.is_symlink()
+            or path.samefile(source) or path.stat().st_nlink != 1 or not proof.audio_matches(source, path, ["invert"])):
+        raise ValueError("Unverified full-track samples")
+    shape = (info["frames"], info["channels"], info["bits"] // 8)
+    with wave.open(str(source), "rb") as original, wave.open(str(path), "rb") as edited:
+        data = np.frombuffer(original.readframes(shape[0]), "u1").reshape(shape).copy()
+        exported = np.frombuffer(edited.readframes(shape[0]), "u1").reshape(shape)
+        data[:, channel-1] = exported[:, channel-1]
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as output:
+            output.setparams(original.getparams())
+            output.writeframes(data.tobytes())
+    path.write_bytes(buffer.getvalue())
 
 
 def quantization(source, path, ops):
@@ -446,6 +477,34 @@ def quantization(source, path, ops):
     if 0 < count <= max(1, frames * channels // 100):
         return dict(different=count, total=frames * channels, max_lsb=1)
     return {}
+
+
+def normalize_export(source, staged, ops):
+    """Reduce a higher-depth GUI export only at a uniquely identifiable PCM grid point."""
+    import wave
+    import numpy as np
+    import proof
+
+    info = proof.audio_info(source)
+    if (not info or staged.resolve() != staged or staged.stat().st_nlink != 1 or source.samefile(staged)
+            or not staged.parent.is_relative_to(source.parent.parent)):
+        raise ValueError("Unbound waveform export")
+    if info["bits"] == 16 and proof.audio_info(staged) == dict(info, bits=24):
+        if info["frames"] * info["channels"] > 2_000_000:
+            raise ValueError("Oversize waveform export")
+        # A 24-bit export can be one least-significant bit away from
+        # the exact original 16-bit grid. Do not round arbitrary audio.
+        with wave.open(str(staged), "rb") as stream:
+            raw = stream.readframes(info["frames"])
+        samples = proof.pcm_frames(raw, 3, info["channels"])
+        rounded = (samples + 128) // 256
+        if (np.abs(samples - rounded * 256).max() > 1 or rounded.min() < -32768 or rounded.max() > 32767):
+            raise ValueError("Imprecise exported samples")
+        with wave.open(str(staged), "wb") as stream:
+            stream.setparams((info["channels"], 2, info["rate"], 0, "NONE", ""))
+            stream.writeframes(rounded.astype("<i2").tobytes())
+    if not proof.audio_matches(source, staged, ops):
+        raise ValueError("Unexpected waveform samples")
 
 
 def repack(path, width):

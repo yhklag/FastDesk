@@ -11,6 +11,8 @@ import soundaction
 import skillstore
 import studio
 import trialedit
+import trackview
+import waveview
 
 HISTORY = studio.HISTORY | {"gifcam", "gmic-qt", "graphicsgale", "imagine", "krita", "pencil2d", "vieas"}
 
@@ -145,9 +147,7 @@ def rank_candidates(pool, name, suggestions, memory):
                 score -= 5
             if "multiline" in signals:
                 score += 4 if "save" in signals else 2
-        if score == 0 and suffix not in TEXT_EXTENSIONS:
-            continue
-        if score == 0:
+        if score == 0 and suffix in TEXT_EXTENSIONS:
             score = 0.5
         if d.get("single") and suffix not in RASTER:
             score += 1
@@ -169,10 +169,35 @@ def signal_probe(data):
     tokens = {
         "geometry": (b"rotate left", b"rotate right", b"rotate 90", b"flip horizontal", b"rotate clockwise", b"rotate counter", b"mirror horizontally"),
         "save": (b"save as", b"save image", b"save file", b"save changes", b"saveas", b"ctrl+s"),
-        "waveform": (b"reverse audio", b"invert phase", b"swap channels", b"reverse selection"),
+        "waveform": (b"reverse audio", b"invert phase", b"swap channels", b"reverse selection", b"invert polarity"),
         "multiline": (b"scintilla", b"richedit50w", b"richedit20w"),
     }
-    return [label for label, words in tokens.items() if any(w in sample for w in words)]
+    if all(word in sample for word in (b"waveform", b"export", b"track")):
+        tokens["waveform"] += (b"waveform",)
+    local = {"geometry": ("垂直翻转", "水平翻转", "向左旋转"), "save": ("另存为", "保存图像"),
+             "waveform": ("交换声道", "反转极性")}
+    return [label for label, words in tokens.items() if any(w in sample for w in words)
+            or any(w.encode(codec) in data for w in local.get(label, ()) for codec in ("utf8", "utf-16le"))]
+
+
+def resource_signals(path, meta):
+    """Look for UI vocabulary outside a launcher stub, without loading modules."""
+    if meta.get("single") or path.suffix != ".zip":
+        return set()
+    hints = set()
+    budget = 5 << 20
+    with zipfile.ZipFile(path) as z:
+        module = Path(meta["exe"]).with_suffix(".dll").name.casefold()
+        for item in z.infolist():
+            name = Path(item.filename)
+            if not (name.name.casefold() == module or re.fullmatch(
+                    r"(?i)(?:en(?:[-_]us)?|zh(?:[-_]cn)?)\.(?:json|ini|xml|lang)", name.name)):
+                continue
+            if 0 < item.file_size <= budget and not item.flag_bits & 1:
+                budget -= item.file_size
+                with z.open(item) as f:
+                    hints.update(signal_probe(f.read(item.file_size)))
+    return hints
 
 
 def resolve_choices(suggestions, pool, name):
@@ -220,6 +245,13 @@ def retry_evidence(names, learned):
     return result
 
 
+def verified_output(name, key, pool, learned):
+    """Only transfer evidence from accepted files on the same release."""
+    stats = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
+    counts = stats.get(Path(name).suffix.casefold(), {})
+    return counts.get("written", 0) > counts.get("failed", 0)
+
+
 def responsive_order(name, choices, pool, failures, learned):
     """Re-rank untried programs using portable interaction evidence; never remove candidates."""
     fmt = Path(name).suffix.casefold()
@@ -228,10 +260,19 @@ def responsive_order(name, choices, pool, failures, learned):
                              (TEXT_EXTENSIONS, "buffer_probe", "multiline"))
     seen = any(counts.get("evidence", {}).get(method) for versions in learned.get("capabilities", {}).values()
                for extensions in versions.values() for ext, counts in extensions.items() if ext in group)
+    if group is RASTER:
+        seen = seen or any(stats.get("evidence", {}).get("menu_preview")
+                           for versions in learned.get("capabilities", {}).values()
+                           for formats in versions.values() for ext, stats in formats.items() if ext in group)
     if not seen and not failures:
         return choices, None
 
     def weight(key):
+        if verified_output(name, key, pool, learned):
+            return 4
+        caps = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
+        if caps.get(fmt, {}).get("evidence", {}).get("startup"):
+            return -2
         signals = pool[key].get("signals", [])
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
             if not re.search(r"(?i)\b" + re.escape(fmt[1:]) + r"\b", pool[key]["desc"]):
@@ -258,7 +299,7 @@ def elect(pool, goal, names, learned=None):
     caps = (learned or {}).get("capabilities", {})
     proven = {
         n: [k for k, d in pool.items() if appropriate(n, d)
-            and caps.get(k, {}).get(str(d.get("version")), {}).get(Path(n).suffix.lower(), {}).get("written")]
+            and verified_output(n, k, pool, learned or {})]
         for n in names
     }
     if not pool:
@@ -296,6 +337,7 @@ def elect(pool, goal, names, learned=None):
                 failed_start = evidence.get("startup") and k not in proven[n]
                 return 2 if failed_start else int(bool(pool[k].get("reserve") and k not in proven[n]))
             ranked.sort(key=fallback)
+        ranked.sort(key=lambda k: k not in proven[n])
         choices[n] = ranked[:limit]
     return dict(choices=choices, key=key, reused=same, count=len(brief))
 
@@ -580,8 +622,14 @@ def choose(cache, goal, names, exclude, memory, additional=None):
         try:
             screen_release(package(cache, pool[k]), pool[k])
             labels = hints.get(pool[k]["digest"])
+            extra = set()
+            if any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names):
+                try:
+                    extra = resource_signals(package(cache, pool[k]), pool[k])
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                    pass
             pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline")
-                                  if isinstance(labels, list) and s in labels]
+                                  if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
 
@@ -645,6 +693,8 @@ def start(cache, tmp, work, meta, key, n):
         p.terminate()
     if p.poll() is not None and p.returncode & 0xFFFFFFFF == 0xC0000135:
         raise ValueError("Missing runtime dependency at startup")
+    if p.poll() is not None:
+        raise ValueError(f"No editor window (exit 0x{p.returncode & 0xffffffff:08x})")
     raise ValueError("No editor window")
 
 
@@ -1123,7 +1173,9 @@ def screen(app, bridge, out, idx, cache):
         data["dismissed_notice"] = notice
     if not dialog and Path(n).suffix.lower() == ".wav" and soundaction.single_clip(rows, out / "delivery" / n):
         data["single_clip"] = True
-    if media_entry or data.get("single_clip"):
+    if not dialog and Path(n).suffix.lower() == ".wav" and trackview.single_track(rows, out / "delivery" / n):
+        data["single_track"] = True
+    if media_entry or data.get("single_clip") or data.get("single_track"):
         data["loaded_document"] = n
     # A custom DirectWrite surface can return a completely blank client bitmap.
     # Offer a read-only preview for explicitly supplied small plain inputs only.
@@ -1172,7 +1224,7 @@ def screen(app, bridge, out, idx, cache):
     return h, im, choices, data
 
 
-def keyboard(p, h, keys, *, tool=False):
+def keyboard(p, h, keys, *, tool=False, observed=None):
     """Send shortcuts only on the isolated desktop and to the selected process."""
     roam.private_desktop()
     relay.active(p, h)
@@ -1193,6 +1245,8 @@ def keyboard(p, h, keys, *, tool=False):
     }
     parts = keys.lower().split("+")
     main = parts.pop()
+    if observed == "shortcuts" and keys == "shift+?":
+        aliases["?"] = 191
     if main in ("-", "minus", "subtract") and "ctrl" in parts:
         aliases[main] = 189
     mods = {"ctrl": 17, "shift": 16}
@@ -1200,6 +1254,8 @@ def keyboard(p, h, keys, *, tool=False):
         main in aliases
         or main in ("a", "s", "z", "e")
         and "ctrl" in parts
+        or observed in ("invert", "reverse", "export") and parts == ["ctrl", "shift"]
+        and re.fullmatch("[a-z]", main)
         or tool
         and not parts
         and re.fullmatch("[a-z]", main)
@@ -1237,7 +1293,11 @@ def keyboard(p, h, keys, *, tool=False):
 
         for m in parts:
             send(mods[m], False)
+        if observed == "shortcuts":
+            time.sleep(.05)
         gui.PostMessage(focus, 256, code, scan | 1)
+        if observed == "shortcuts":
+            time.sleep(.05)
         gui.PostMessage(focus, 257, code, ctypes.c_int(scan | 0xC0000001).value)
         time.sleep(0.045)
         for m in reversed(parts):
@@ -1517,8 +1577,8 @@ def canvas_control(label):
     """Map observed controls to effects, distinguishing menus from edits."""
     leaf = re.sub(r"\s+", " ", label.strip().casefold()).rstrip(" ⏵▶▸>")
     for op, pattern in (
-        ("cw", r"rotate 90°? cw|顺时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?clockwise(?: 90°?)?"),
-        ("ccw", r"rotate 90°? ccw|逆时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?counter[ -]?clockwise(?: 90°?)?"),
+        ("cw", r"向右旋转\s*90°?|rotate 90°? cw|顺时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?clockwise(?: 90°?)?"),
+        ("ccw", r"向左旋转\s*90°?|rotate 90°? ccw|逆时针\s*(?:旋转)?\s*90°?|(?:rotate )?(?:90°? )?counter[ -]?clockwise(?: 90°?)?"),
         ("half", r"(?:旋转\s*180°?|180°?\s*旋转|rotate 180°?)"),
         ("mirror", r"水平翻转|左右翻转|(?:flip|mirror) horizontal(?:ly)?"),
         ("flip", r"垂直翻转|上下翻转|(?:flip|mirror) vertical(?:ly)?"),
@@ -1592,7 +1652,9 @@ def project_title(path, title):
 def visual_step(state, ops, history):
     """Search the observed menu graph from the last visually confirmed orientation."""
     info = state.get("capability", {})
-    if not ops or state["view"] != "editor" or info.get("visible") not in ("source", "partial", "target"):
+    if state["view"] != "editor" and not (state["view"] == "popup" and info.get("parent_preview")):
+        return
+    if not ops or info.get("visible") not in ("source", "partial", "target"):
         return
     current = [] if info["visible"] == "source" else info.get("observed", ops[:info.get("matched", 0)])
     blocked = {label for event in history if event.get("ineffective") or event.get("unexpected")
@@ -1670,6 +1732,8 @@ def visual_step(state, ops, history):
             visited.add(result)
             paths.append(seq)
 
+    if info.get("parent_preview"):
+        return
     # A disabled transform on a verified raster may need an active selection.
     needed = ops[len(current):] if ops[:len(current)] == current else ops
     if (needed and needed[0] in state.get("disabled_edits", []) and not info.get("occluded")
@@ -1678,6 +1742,15 @@ def visual_step(state, ops, history):
         return dict(actions=[["key", "esc"], ["key", "esc"], ["key", "ctrl+a"]],
                     expect="Enable selected object transforms", select_canvas=True)
 
+    # A toolbar may group several kinds of transforms under one button.
+    if needed and needed[0] in ("cw", "ccw", "half", "mirror", "flip"):
+        for role in (("reflection", "rotation") if needed[0] in ("mirror", "flip") else ("rotation",)):
+            groups = [k for k, label in info.get("controls", {}).items() if canvas_control(label) == role
+                      and state["items"].get(k, "").startswith(("Button ", "SplitButton "))
+                      and label not in blocked and not any(e.get("before") == state.get("key")
+                      and label in e.get("actions", []) for e in history)]
+            if len(groups) == 1:
+                return dict(actions=[["click", groups[0]]], expect="Inspect transform group", strategy="inspect menu")
     # Object and canvas transforms need not be in the same menu.
     families = ["image|图像", "canvas|画布", "transform|变换", "modify|修改"]
     if needed and needed[0] in ("mirror", "flip"):
@@ -1687,6 +1760,18 @@ def visual_step(state, ops, history):
             match = re.fullmatch(r"(?i)MenuItem (" + family + r") @\d+,\d+", item)
             if match and not any(e.get("before") == state.get("key") and match[1] in e["actions"] for e in history):
                 return dict(actions=[["click", key]], expect="Discover available transforms", strategy="inspect menu")
+
+
+def inherit_preview(parent, popup, items):
+    """Carry orientation through a newly opened transform menu, never through a save."""
+    info = parent.get("capability", {})
+    if popup.get("view") != "popup" or info.get("visible") not in ("source", "partial"):
+        return
+    controls = {k: v[0] for k, v in items.items() if v[3] == "MenuItem"
+                and canvas_control(v[0]) in ("cw", "ccw", "half", "mirror", "flip", "gray")}
+    if controls:
+        popup["capability"] = dict({k: info[k] for k in ("visible", "observed", "matched") if k in info},
+                                   controls=controls, parent_preview=True, occluded=True)
 
 
 def observe_change(before, after, event):
@@ -2221,6 +2306,83 @@ def export_fields(rows):
     return fields[0], buttons[0]
 
 
+def export_wave(app, bridge, path, ops, event):
+    """Read back an owned native Save As path, verify samples, then replace only the copy."""
+    import tempfile
+
+    roam.private_desktop()
+    n, proc, base = app
+    source = path.parent.parent / "inputs" / n
+    if (n != path.name or not path.is_absolute() or path.parent.name != "delivery"
+            or path.resolve() != path or path.stat().st_nlink != 1 or source.resolve() != source
+            or source.suffix.lower() != ".wav" or relay.digest(source) != relay.digest(path)):
+        raise ValueError("Unbound waveform destination")
+    digest = relay.digest(source)
+
+    def dialog():
+        hits = [w for w in roam.handles(proc) if w != base and gui.GetClassName(w) == "#32770"
+                and gui.IsWindowEnabled(w) and gui.GetWindow(w, 4) in (0, base)
+                and re.fullmatch("(?i)save as|export audio|export|另存为|导出音频|导出", gui.GetWindowText(w))]
+        if len(hits) == 1 and roam.pid(base) == proc.pid:
+            return hits[0]
+
+    for _ in range(60):
+        time.sleep(.08)
+        h = dialog()
+        if h:
+            break
+    else:
+        raise ValueError("Missing native audio export")
+    time.sleep(.22)
+    relay.active(proc, h)
+    entries = roam.children(h)
+    field = roam.file_edit(h, entries)
+    buttons = [b for b, kind, num, _ in entries if kind == "Button" and num == 1 and gui.IsWindowEnabled(b)
+               and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出")]
+    if (not field or len(buttons) != 1 or not gui.IsChild(h, field) or roam.pid(field) != proc.pid
+            or roam.pid(buttons[0]) != proc.pid or dialog() != h):
+        raise ValueError("Ambiguous waveform export")
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
+        staged = Path(folder) / n
+        roam.replace(field, str(staged))
+        if (relay.native.read_value(field, 512) != str(staged) or staged.resolve() != staged
+                or staged.exists() or staged.is_symlink() or dialog() != h or not gui.IsChild(h, buttons[0])
+                or not gui.IsChild(h, field) or not gui.IsWindowEnabled(buttons[0])):
+            raise ValueError("Unconfirmed waveform export location")
+        event["export_path_verified"] = True
+        gui.PostMessage(buttons[0], 245, 0, 0)
+        for _ in range(65):
+            time.sleep(.09)
+            if staged.is_file() and gui.IsWindowEnabled(base) and not gui.IsWindowVisible(h):
+                if completed_save(lambda _, f, __: bool(proof.audio_info(f)), source, staged, ops):
+                    break
+        else:
+            raise ValueError("No completed waveform export")
+        event["exported_pcm"] = proof.audio_info(staged)
+        soundaction.normalize_export(source, staged, ops)
+        if (not completed_save(proof.audio_matches, source, staged, ops) or path.resolve() != path
+                or path.stat().st_nlink != 1 or digest != relay.digest(path) or digest != relay.digest(source)
+                or staged.resolve() != staged):
+            raise ValueError("Changed waveform files")
+        try:
+            os.replace(staged, path)
+        except PermissionError:
+            # A waveform renderer may still have the input memory-mapped.
+            # Release only the disposable owner after the export has passed.
+            if (proc.poll() is not None or roam.pid(base) != proc.pid or target(proc, base) != base
+                    or not gui.IsWindowEnabled(base)):
+                raise
+            proc.terminate()
+            proc.wait(timeout=3)
+            event["released_mapping"] = True
+            if (staged.resolve() != staged or path.resolve() != path or path.stat().st_nlink != 1
+                    or digest != relay.digest(path) or digest != relay.digest(source)
+                    or not completed_save(proof.audio_matches, source, staged, ops)):
+                raise ValueError("Waveform changed after closing editor")
+            os.replace(staged, path)
+        event["export_verified"] = True
+
+
 def export_raster(app, path, prior, ops, bridge, event):
     """Request an isolated, new file. Promote only bytes verified against the entire target."""
     import tempfile
@@ -2303,6 +2465,31 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
             event["commit"] = True
     moves = request.get("actions") or []
     if n in log.get("audit", {}).get("audio", {}):
+        if any(op == "click" and str(key) not in items for op, key in moves):
+            if (target(p, base) != h or changed(work / n, prior)
+                    or any(e.get("invalid_reference") for e in log["steps"][n][-3:-1])):
+                raise ValueError("Repeated or stale ungrounded audio operation")
+            current = screen(app, bridge, out, len(log["steps"][n]), cache)
+            current[3]["retry"] = "点击参数必须是当前 items 的编号，不能传界面文字。上次未操作。"
+            event.update(invalid_reference=True, ineffective=True, after=current[3]["key"])
+            return current
+        waveform = (request.get("matched") == "wave_table"
+                    and data.get("capability", {}).get("waveform", {}).get("lanes"))
+        if data.get("single_track") or waveform:
+            if h != base or target(p, base) != h or changed(work / n, prior):
+                raise ValueError("Stale audio track")
+            ops = log["audit"]["audio"][n]
+            channel = soundaction.single_channel(ops)
+            whole = ["invert"] if channel else ops
+            if waveform:
+                waveview.edit_wave(app, bridge, work / n, whole, event)
+            else:
+                trackview.edit_track(app, bridge, work / n, whole, event, cache[n] / "Music")
+            if channel:
+                if not event.get("export_verified"):
+                    raise ValueError("Missing audio export")
+                event["retained_channel"] = channel
+            return None
         if data.get("single_clip"):
             if h != base or target(p, base) != h or changed(work / n, prior):
                 raise ValueError("Stale audio clip")
@@ -2441,6 +2628,13 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                 event["member_confirmed"] = True
             if "invokable" in data:
                 invoke_canvas(app, s, work / n, str(choice), bridge)
+            elif (h == base and items[str(choice)][3] == "ocr" and len(moves) == 1
+                  and data.get("capability", {}).get("waveform", {}).get("lanes")
+                  and re.fullmatch(r"(?i)effects?|process|edit|处理|效果|编辑", label)):
+                if frame_delta(im, roam.render(p, h)) or changed(work / n, prior):
+                    raise ValueError("Stale waveform menu")
+                waveview.tap(p, h, *items[str(choice)][1:3])
+                event["lane_menu"] = True
             else:
                 click(app, h, items, choice)
             if items[str(choice)][3] == "option":
@@ -2545,8 +2739,13 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
         event["written"] = True
         return None
     after = screen(app, bridge, out, len(log["steps"][n]), cache)
+    if (request.get("matched") == "visual" and request.get("strategy") == "inspect menu"
+            and h == base and after[0] != base and target(p, base) == after[0]):
+        inherit_preview(data, after[3], after[2])
     if request.get("matched") == "visual" and request.get("probe") and after[0] == base:
         trial = request["probe"]
+        if data.get("capability", {}).get("parent_preview"):
+            event["menu_preview"] = True
         observed = after[3].setdefault("capability", {})
         valid = picture_bound(out / "inputs" / n, after[1], trial)
         if not valid and data["capability"].get("selection_overlay") and target(p, base) == base:
@@ -2723,7 +2922,7 @@ def canvas_probe(path, frame, items, ops=()):
             options[key] = label
     info = {"controls": options}
     if path.suffix.lower() == ".wav":
-        preview = proof.waveform_preview(path, frame)
+        preview = proof.waveform_preview(path, frame) or waveview.preview(path, frame)
         if preview:
             info["waveform"] = preview
     if path.suffix.lower() in RASTER:
@@ -2735,7 +2934,7 @@ def canvas_probe(path, frame, items, ops=()):
                 info.update(visible="target" if matched[0] == len(ops) else "partial", matched=matched[0])
             elif matched:
                 info["visible"] = "ambiguous"
-    return info if options or info.get("visible") else {}
+    return info if options or info.get("visible") or info.get("waveform") else {}
 
 
 def framed_preview(a, b):
@@ -2982,6 +3181,9 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                         if delivery.suffix.lower() == ".wav" and soundaction.single_clip(rows, delivery):
                             probe["single_clip"] = True
                             return h
+                        if delivery.suffix.lower() == ".wav" and trackview.single_track(rows, delivery):
+                            probe["single_track"] = True
+                            return h
                         if file_visible(rows, delivery):
                             probe["file_entry"] = True
                             return h
@@ -3000,6 +3202,8 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                 except RuntimeError:
                     pass
         time.sleep(0.14)
+    if p.poll() is not None:
+        probe["exit_before_binding"] = p.returncode
     if opened:
         raise ValueError("Unconfirmed input binding after import")
     raise ValueError("Could not prove input binding")
@@ -3357,6 +3561,31 @@ def focus_child(p, h):
     return hwnd
 
 
+def exploration_budget(history, used, limit, precision=False):
+    """Return the next per-input cap and the reason for any change."""
+    if precision and limit < 32:
+        return 32, "verified rounding loss"
+    if limit - used > 3 or limit >= 24 or not history:
+        return limit, None
+    e = history[-1]
+    if e.get("editor"):
+        return min(24, used + 6), "fresh binding"
+    if e.get("preview_verified") or e.get("checkpoint_pixels") or e.get("visible") == "target":
+        return min(24, used + 4), "verified canvas"
+    if len(e.get("confirmed_audio", [])) > max((len(x.get("confirmed_audio", [])) for x in history[:-1]), default=0):
+        return min(24, used + 4), "audio progress"
+    return limit, None
+
+
+def unproductive(history):
+    # Navigation through distinct menus is useful. Several rejected actions
+    # without a single confirmed edit are evidence for changing the editor.
+    recent = history[-5:]
+    return (sum(bool(e.get("ineffective") or e.get("unexpected")) for e in recent) >= 3
+            and not any(e.get("preview_verified") or e.get("checkpoint_pixels") or e.get("confirmed_audio")
+                        or e.get("visible") in ("partial", "target") for e in recent))
+
+
 def stalled(history):
     if len(history) < 2:
         return False
@@ -3569,6 +3798,7 @@ def run(tmp, x, port):
             except Exception:
                 if p.poll() is None:
                     p.terminate()
+                    p.wait(timeout=3)
                 raise
 
         def boot(n, k=None, depth=0):
@@ -3622,6 +3852,16 @@ def run(tmp, x, port):
                         log["runs"].append(dict(name=n, replan=reason, order=available))
                     if working_digest[n] != prior[n]:
                         retire(n)
+                    elif (last in ("Could not prove input binding", "No editor window (exit 0x8898008d)") and "import" not in item
+                          and "save" in item["signals"] and {"waveform", "geometry"}.intersection(item["signals"])
+                          and not any(r.get("retry_binding") == candidate for r in log["runs"])
+                          and not changed(work / n, prior[n])):
+                        # The renderer may have exited or never presented controls.
+                        # Repeat once in a fresh profile, only before any input.
+                        log["runs"].append(dict(name=n, retry_binding=candidate, replan="fresh renderer"))
+                        time.sleep(.36)
+                        remaining.insert(0, candidate)
+                        k = candidate
                 finally:
                     item["ended"] = seek.ms(start_at)
             with attempts_lock:
@@ -3854,9 +4094,19 @@ def run(tmp, x, port):
                 history.append(step)
             history.reverse()
             if objective.get("expected_audio"):
+                if state.get("single_track"):
+                    return ex.submit(dict, matched="audio_track", expect="Verify timeline selection and export")
                 if state.get("single_clip"):
                     return ex.submit(dict, matched="audio_clip", expect="Verify clip edits and export")
                 proposal = soundaction.propose(state, objective["expected_audio"], history)
+                if not proposal and state.get("capability", {}).get("waveform", {}).get("lanes"):
+                    if (not history and state["capability"]["waveform"].get("visible") == "source"
+                            and waveview.has_help(states[n][1])):
+                        return ex.submit(dict, matched="wave_table", expect="Identify effects from shortcut descriptions")
+                    for key, item in state["items"].items():
+                        match = re.fullmatch(r"(?i)ocr (effects?|process|edit|处理|效果|编辑) @\d+,\d+", item)
+                        if match and not any(match[1] in e.get("actions", []) for e in history):
+                            return ex.submit(dict, actions=[["click", key]], expect="Inspect waveform tools")
                 if proposal:
                     return ex.submit(dict, proposal)
             if n in texts:
@@ -3886,10 +4136,18 @@ def run(tmp, x, port):
             return ex.submit(timed, "model", n, predict, n, state, objective, history)
 
         pending = {}
-        # Allow a bounded re-edit on a pristine copy after independently verified precision loss.
+        limits = dict.fromkeys(names, 16)
         for turn in range(32):
-            live = [n for n in apps if states[n] and n not in log["errors"]
-                    and (turn < 16 or (n, selected[n]) in retry_precision)]
+            live = []
+            for n in apps:
+                if not states[n] or n in log["errors"]:
+                    continue
+                limits[n], reason = exploration_budget(log["steps"][n], turn, limits[n],
+                                                       (n, selected[n]) in retry_precision)
+                if reason:
+                    log.setdefault("budgets", []).append(dict(name=n, turn=turn, limit=limits[n], reason=reason))
+                if turn < limits[n]:
+                    live.append(n)
             if not live:
                 break
             if parallel:
@@ -3955,9 +4213,14 @@ def run(tmp, x, port):
                             event["clock_restored"] = soundaction.retag_rate(path, sizes[n]["rate"])
                         if wide:
                             event["demotion"] = soundaction.repack(path, 2)
+                        if event.get("retained_channel"):
+                            soundaction.retain_channel(source, path, event["retained_channel"])
                         confirmed = completed_save(proof.audio_matches, source, path, ops)
                         event["samples_verified"] = confirmed
                         if confirmed:
+                            if event.get("retained_channel"):
+                                event["whole_track_effects"] = event.get("confirmed_audio", [])
+                                event["confirmed_audio"] = ops
                             event["written"] = True
                         if not confirmed:
                             editor = selected[n]
@@ -3977,6 +4240,10 @@ def run(tmp, x, port):
                     history = log["steps"][n]
                     offset = max((i + 1 for i, step in enumerate(history) if step.get("editor")), default=0)
                     hist = history[offset:]
+                    if nxt and unproductive(hist):
+                        log.setdefault("budgets", []).append(dict(name=n, turn=turn, editor=selected[n],
+                                                                 reason="repeated ineffective input"))
+                        raise ValueError("Repeated ineffective input")
                     if nxt and stalled(hist):
                         raise ValueError("Repeated transition")
                     if nxt and len(hist) >= 4 and len({i.get("after") for i in hist[-4:]}) == 1:

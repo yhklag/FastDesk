@@ -19,6 +19,46 @@ class SingleClipTests(unittest.TestCase):
         self.rows = [dict(kind="Text", enabled=True, name=value)
                      for value in ("1 clip", "tone · 00:00.250", "1 track", "48 kHz\nSTEREO")]
 
+    def test_only_take_channel_bytes_from_verified_editor_audio(self):
+        def save(path, frames):
+            with wave.open(str(path), "wb") as clip:
+                clip.setparams((2, 2, 8000, 0, "NONE", ""))
+                clip.writeframes(struct.pack("<4h", *frames))
+        out = self.path.with_name("export.wav")
+        save(self.path, [14, 200, 43, -58])
+        save(out, [-14, -200, -43, 57])
+        before = out.read_bytes()
+        with self.assertRaises(ValueError):
+            soundaction.retain_channel(self.path, out, 2)
+        self.assertEqual(before, out.read_bytes())
+        save(out, [-14, -200, -43, 58])
+        soundaction.retain_channel(self.path, out, soundaction.single_channel(["invert:2"]))
+        self.assertTrue(proof.audio_matches(self.path, out, ["invert:2"]))
+        self.assertIsNone(soundaction.single_channel(["invert:2", "reverse"]))
+
+    def test_wave_export_requires_unique_precision_grid_and_exact_final_samples(self):
+        staged = self.path.with_name("staged.wav")
+
+        def render(values):
+            with wave.open(str(staged), "wb") as f:
+                f.setparams((2, 3, 8000, 0, "NONE", ""))
+                f.writeframes(b"".join(int(v).to_bytes(3, "little", signed=True) for v in values))
+
+        with wave.open(str(self.path), "wb") as f:
+            f.setparams((2, 2, 8000, 0, "NONE", ""))
+            f.writeframes(struct.pack("<4h", 8, -10, 0, 64))
+        render([-2047, 2559, 0, -16384])
+        soundaction.normalize_export(self.path, staged, ["invert"])
+        self.assertTrue(proof.audio_matches(self.path, staged, ["invert"]))
+        for wrong in (-2046, -2304, 2048):
+            render([wrong, 2559, 0, -16384])
+            with self.assertRaises(ValueError):
+                soundaction.normalize_export(self.path, staged, ["invert"])
+
+    def test_label_is_not_a_click_id(self):
+        with self.assertRaisesRegex(ValueError, "control ID"):
+            soundaction.guard(dict(items={}), ["invert"], [], dict(actions=[["click", "Waveform"]]), {})
+
     def test_project_without_file_title_needs_one_matching_duration(self):
         self.assertTrue(soundaction.single_clip(self.rows, self.path))
         for label in ("tone · 00:00.252", "atone · 00:00.250", "tone.mp3 · 00:00.250"):

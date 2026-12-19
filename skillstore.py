@@ -27,7 +27,7 @@ def failure_cause(error):
 
 
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
-              "clock_44100", "clock_48000", "clock_96000"}
+              "clock_44100", "clock_48000", "clock_96000", "menu_preview"}
 
 
 def _count(counts, key):
@@ -128,6 +128,9 @@ def _record(memory, trace, lesson):
                     _count(counts, "wide_pcm")
             if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):
                 _count(counts, "tree_checkpoint")
+            if (any(e.get("menu_preview") and e.get("preview_verified") for e in events[start:])
+                    and any(e.get("pixels_verified") for e in events[start:])):
+                _count(counts, "menu_preview")
             if attempt.get("probe", {}).get("trial") == "verified":
                 _count(counts, "buffer_probe")
             successful.add(app)

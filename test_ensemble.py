@@ -12,6 +12,65 @@ import stagebench
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_verified_part_survives_unrelated_failure_and_candidate_limit(self):
+        pool = {str(i): dict(desc="Image editor", bytes=i, version="3", signals=["geometry"]) for i in range(10)}
+        pool["9"]["signals"] = []
+        stats = dict(written=1, failed=0, unbound=0, evidence={"menu_preview": 1})
+        learned = dict(capabilities={"9": {"3": {".png": stats}}})
+        with patch.object(ensemble.discovery, "decide", return_value={"choices": {"a.png": list(pool)}}):
+            ranked = ensemble.elect(pool, "test", ["a.png", "b.png"], learned)["choices"]["a.png"]
+        self.assertEqual(ranked[0], "9")
+        self.assertEqual(ensemble.responsive_order("a.png", ["0", "9"], pool, ["commit"], learned)[0][0], "9")
+        pool["9"]["version"] = "4"
+        self.assertFalse(ensemble.verified_output("a.png", "9", pool, learned))
+        self.assertEqual(ensemble.responsive_order("b.bmp", ["9", "0"], pool, [], learned)[0], ["0", "9"])
+
+    def test_screening_localized_resources(self):
+        import zipfile
+        self.assertEqual(ensemble.signal_probe("另存为 水平翻转".encode("utf-16le")), ["geometry", "save"])
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "app.zip"
+            with zipfile.ZipFile(f, "w") as z:
+                z.writestr("languages/zh-cn.json", "垂直翻转")
+                z.writestr("Editor.dll", b"Export Track Waveform")
+                z.writestr("other.dll", b"save as")
+            self.assertEqual(ensemble.resource_signals(f, dict(exe="editor.exe")), {"waveform", "geometry"})
+
+    def test_keep_checked_orientation_only_in_an_attached_transform_popup(self):
+        parent = dict(view="editor", items={"4": "Button 旋转 @22,35"},
+                      capability=dict(controls={"4": "旋转"}, visible="partial", matched=1))
+        ops = ["ccw", "flip"]
+        self.assertEqual(ensemble.visual_step(parent, ops, [])["actions"], [["click", "4"]])
+        popup = dict(view="popup", items={"1": "MenuItem 垂直翻转 @13,2", "2": "MenuItem 向左旋转 90° @13,5"})
+        items = {k: (s.split(" @")[0].split(" ", 1)[1], 0, 0, "MenuItem", None) for k, s in popup["items"].items()}
+        self.assertIsNone(ensemble.visual_step(popup, ops, []))
+        ensemble.inherit_preview(parent, popup, items)
+        self.assertEqual(ensemble.visual_step(popup, ops, [])["probe"], ops)
+        other = dict(view="popup")
+        ensemble.inherit_preview(dict(capability=dict(visible="ambiguous")), other, items)
+        self.assertNotIn("capability", other)
+
+    def test_disposable_desktop_cleanup_leaves_other_windows_alone(self):
+        import isolate
+        from unittest.mock import Mock
+        desktop = Mock()
+        desktop.EnumDesktopWindows.return_value = [1, 2, 3]
+        with patch.object(isolate, "win32gui") as gui:
+            gui.GetClassName.side_effect = ["#32770", "CabinetWClass", "CabinetWClass"]
+            gui.IsWindowEnabled.side_effect = [False, True]
+            isolate.close_folder_views(desktop)
+        gui.PostMessage.assert_called_once_with(3, 16, 0, 0)
+
+    def test_progress_scoped_budget(self):
+        budget = ensemble.exploration_budget
+        self.assertEqual(budget([dict(editor="other")], 15, 16)[0], 21)
+        self.assertEqual(budget([dict(visible="target")], 21, 21)[0], 24)
+        self.assertEqual(budget([dict(visible="target")], 24, 24)[0], 24)
+        self.assertEqual(budget([dict(confirmed_audio=["invert"])]*2, 16, 16)[0], 16)
+        self.assertEqual(budget([], 16, 16, True)[0], 32)
+        self.assertTrue(ensemble.unproductive([dict(ineffective=True)]*3))
+        self.assertFalse(ensemble.unproductive([dict(ineffective=True)]*3 + [dict(preview_verified=True)]))
+
     def test_audio_swap_needs_a_unique_specific_output_and_competing_bindings(self):
         states = {"a": [None]*3 + [dict(single_clip=True)], "b": [None]*3 + [{}]}
         initial = {"a": "x", "b": "y"}
