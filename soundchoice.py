@@ -178,3 +178,103 @@ def edit(app, bridge, path, ops, event):
             staged.replace(path)
             event["export_path_verified"] = True
     event.update(save_verified=True, confirmed_audio=list(ops))
+
+
+def _commands(menu):
+    """Inspect even disabled commands. A selection may enable a previously hidden effect."""
+    commands = {}
+    for label, cmd, enabled in menu:
+        op = soundaction.operation(label)
+        if re.fullmatch(r"(?:page|edit|selection|select|编辑|选择) > (?:select all|全选)", label, re.I):
+            op = "select"
+        elif re.fullmatch(r"(?:file|文件) > (?:save|保存)", label, re.I):
+            op = "save"
+        if op:
+            commands[op] = None if op in commands else (label, cmd, enabled)
+    return {op: item for op, item in commands.items()
+            if item and sum(other == item[1] for _, other, _ in menu) == 1}
+
+
+def _bound(app, path, dirty=False):
+    name, proc, root = app
+    args = getattr(proc, "args", None)
+    if (path.name != name or path.suffix.lower() != ".wav" or path.parent.name != "delivery"
+            or not isinstance(args, (list, tuple)) or len(args) != 2 or args[1] != path
+            or proc.poll() is not None or roam.handles(proc) != [root] or not gui.GetMenu(root)):
+        return False
+    title = gui.GetWindowText(root)
+    marker = r"\s*\*" if dirty else ""
+    match = re.fullmatch(re.escape(name) + marker + r"(?:\s+\(([^*()]*)\))?", title, re.I)
+    if not match or not match[1]:
+        return bool(match)
+    # Treat a displayed sample clock and precision as constraints, never as decoration.
+    meta = proof.audio_info(path)
+    rate = re.findall(r"\b(\d+)(?:\.0+)?\s*(?:Hz|Гц)\b", match[1], re.I)
+    depth = re.findall(r"\b(\d+)\s*(?:bits?|бит)\b", match[1], re.I)
+    return bool(meta and rate == [str(meta["rate"])] and depth == [str(meta["bits"])])
+
+
+def native_effects(app, path):
+    """Only offer region commands for a clean, single document and an explicit Select All."""
+    roam.private_desktop()
+    if not _bound(app, path):
+        return []
+    commands = _commands(roam.menus(app[2]))
+    if ("select" not in commands or not commands["select"][2]
+            or "save" not in commands or commands["save"][2]):
+        return []
+    return [op for op in commands if op in ("swap", "invert", "reverse")]
+
+
+def native_edit(app, path, ops, event):
+    """Confirm selection and modification via live menu state, then compare every saved sample."""
+    start = time.perf_counter()
+    available = native_effects(app, path)
+    source = path.parent.parent / "inputs" / path.name
+    meta = proof.audio_info(source)
+    if not meta or meta["bits"] != 16 or not set(proof.audio_ops(ops, meta["channels"])) <= set(available):
+        raise ValueError("Unavailable native effect")
+    proc, root = app[1:]
+    original = relay.digest(source)
+    event.update(method="audio_region", confirmed_audio=[], effects_available=available)
+
+    def check():
+        if (any(f.resolve() != f or f.stat().st_nlink != 1 for f in (source, path))
+                or relay.digest(source) != original or source.samefile(path)):
+            raise ValueError("Unbound audio copy")
+
+    def send(action, dirty, digest):
+        check()
+        if not _bound(app, path, dirty) or relay.digest(path) != digest:
+            raise ValueError("Stale native audio edit")
+        item = _commands(roam.menus(root)).get(action)
+        if not item or not item[2]:
+            raise ValueError("Missing or disabled audio command")
+        relay.active(proc, root)
+        gui.PostMessage(root, 273, item[1], 0)
+        event["actions"].append(item[0])
+        time.sleep(.04)
+
+    def wait(action, dirty, enabled):
+        for _ in range(32):
+            if _bound(app, path, dirty):
+                item = _commands(roam.menus(root)).get(action)
+                if item and item[2] == enabled:
+                    return
+            time.sleep(.04)
+        raise ValueError("Missing native audio receipt")
+
+    prior = original
+    for index, op in enumerate(ops):
+        send("select", False, prior)
+        wait(op, False, True)
+        send(op, False, prior)
+        wait("save", True, True)
+        send("save", True, prior)
+        wait("save", False, False)
+        check()
+        if relay.digest(path) == prior or not proof.audio_matches(source, path, ops[:index + 1]):
+            raise ValueError("Native audio samples do not match the expected effect")
+        prior = relay.digest(path)
+        event["confirmed_audio"].append(op)
+    event.update(save_verified=True, edit_ms=round(1000 * (time.perf_counter() - start), 1))

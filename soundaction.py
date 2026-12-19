@@ -252,7 +252,7 @@ def operation(path):
             return "invert"
         if leaf in ("reverse", "reverse audio", "倒放", "反向"):
             return "reverse"
-        if leaf in ("swap channels", "swap stereo channels", "交换声道", "交换左右声道"):
+        if leaf in ("channel swap", "swap channels", "swap stereo channels", "交换声道", "交换左右声道"):
             return "swap"
 
 

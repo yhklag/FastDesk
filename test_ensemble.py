@@ -25,6 +25,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(ensemble.verified_output("a.png", "9", pool, learned))
         self.assertEqual(ensemble.responsive_order("b.bmp", ["9", "0"], pool, [], learned)[0], ["0", "9"])
 
+    def test_context_edit_requires_transform_and_save_and_yields_to_binding_failure(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as folder:
+            f = Path(folder) / "app.zip"
+            for value, ok in [(b"&Save As", True), (b"", False)]:
+                with zipfile.ZipFile(f, "w") as z:
+                    z.writestr("view.exe", b"Context Menu Flip horizontally " + value)
+                hints = ensemble.resource_signals(f, dict(exe="view.exe"))
+                self.assertEqual("context_edit" in hints, ok)
+        pool = {"a": dict(desc="Image editor", signals=["menu", "geometry", "save"]),
+                "b": dict(desc="Image viewer", signals=["context_edit", "geometry", "save"], version=1)}
+        self.assertEqual(ensemble.responsive_order("x.png", list(pool), pool, [], {})[0], ["b", "a"])
+        memory = dict(capabilities={"b": {"1": {".png": dict(evidence={"binding": 1})}}})
+        self.assertEqual(ensemble.responsive_order("x.png", list(pool), pool, ["binding"], memory)[0], ["a", "b"])
+
     def test_cold_start_requires_two_signals_and_keeps_every_option(self):
         pool = {k: dict(desc="Image editor", version="1", signals=s) for k, s in
                 (("a", []), ("b", ["save"]), ("c", ["geometry", "save"]))}
@@ -337,6 +352,17 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(ensemble.canvas_control("Rotate View"))
         self.assertIsNone(ensemble.canvas_control("Save All"))
         self.assertEqual(ensemble.canvas_control("逆时针 90°"), "ccw")
+
+    def test_repeated_unbound_surfaces_only_break_ties_in_the_same_medium(self):
+        pool = {"plain": dict(signals=["save"]), "menu": dict(signals=["save", "menu"])}
+        stats = dict(unbound=1, evidence={"missed_surface": 1})
+        memory = dict(capabilities={key: {"v": {".wav": stats}} for key in ("x", "y")})
+        order, reason = ensemble.responsive_order("a.wav", list(pool), pool, [], memory)
+        self.assertEqual(order, ["menu", "plain"])
+        self.assertEqual(reason["menu_bias"], 2)
+        self.assertEqual(ensemble.responsive_order("x.csv", list(pool), pool, [], memory)[0], list(pool))
+        del memory["capabilities"]["y"]
+        self.assertEqual(ensemble.responsive_order("b.wav", list(pool), pool, [], memory)[0], list(pool))
 
     def test_feedback_reorders_without_losing_eligible_candidates(self):
         pool = {"x": {}, "y": {"signals": ["multiline"]}}

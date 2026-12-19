@@ -28,7 +28,8 @@ def failure_cause(error):
 
 
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
-              "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer"}
+              "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
+              "context_export", "missed_menu", "missed_surface"}
 
 
 def _count(counts, key):
@@ -93,7 +94,11 @@ def _record(memory, trace, lesson):
         if not attempt.get("bound"):
             counts["unbound" if attempt.get("error") else "uncertain"] += 1
             if attempt.get("error"):
-                _count(counts, failure_cause(attempt["error"]))
+                cause = failure_cause(attempt["error"])
+                _count(counts, cause)
+                if cause in ("binding", "startup") and attempt.get("signals"):
+                    signals = attempt["signals"]
+                    _count(counts, "missed_menu" if "menu" in signals else "missed_surface")
             continue
         counts["bound"] += 1
         if i != last_bound[name, app]:
@@ -119,6 +124,9 @@ def _record(memory, trace, lesson):
             _count(counts, failure_cause(reason))
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if any(e.get("method") == "canvas_context" and e.get("preview_verified") and e.get("pixels_verified")
+                   and e.get("export_verified") for e in events[start:]):
+                _count(counts, "context_export")
             if "menu" in attempt.get("signals", []) and any(
                     (e.get("native_passes") and e.get("samples_verified")) or
                     (e.get("preview_verified") and e.get("pixels_verified")) for e in events[start:]):

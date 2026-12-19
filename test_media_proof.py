@@ -135,6 +135,30 @@ class MediaProofTests(unittest.TestCase):
             self.assertFalse(proof.column_layout_matches(bad, [",".join(header)], ["area,rate,cost,category"]))
         self.assertFalse(proof.column_layout_matches("在 rate 前增加列 cost", ["rate,rate"], ["cost,rate,rate"]))
 
+    def test_field_and_literal_are_distinct_even_when_both_in_range(self):
+        row = ["1", "21", "9", "3"]
+        base = ["/", {"field": 2}]
+        self.assertEqual(proof.arithmetic(row, base + [{"field": 4}]), 7)
+        for value in (4, "4"):
+            self.assertEqual(proof.arithmetic(row, base + [{"literal": value}]), 5.25)
+        for wrong in (4, {"field": 4}, {"field": "4"}, {"literal": True}, {"field": 1, "literal": 4}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                proof.arithmetic(row[:3], base + [wrong])
+        with self.assertRaises(ValueError):
+            proof.arithmetic(row, ["+", {"literal": 2}, "3"])
+
+    def test_retry_invalid_compute_requires_explicit_literal(self):
+        def response(rhs):
+            calc = {"expr": ["/", {"field": 2}, rhs], "replace": 2, "places": 2}
+            return {"filters": {"data": {"header": 0, "and": [], "compute": calc}}}
+
+        with patch.object(proof.discovery, "decide",
+                          side_effect=[response({"field": 6}), response({"literal": "6"})]) as model:
+            result = proof.derive("divide second field by 6", {"data": ["1 15 8", "2 6 7"]}, {})
+        self.assertIn("operand_repair", model.call_args.args[1])
+        self.assertEqual(result["rows"]["data"], ["1 2.50 8", "2 1.00 7"])
+        self.assertEqual(result["retries"], 1)
+
     def test_compute_is_bounded_and_never_accepts_code_or_free_text(self):
         source = {"x": ["id,value", "a,1", "b,4"]}
         invalid = [{"replace": 2, "expr": expr} for expr in (

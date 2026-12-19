@@ -151,13 +151,20 @@ def decide(prompt, data, fallbacks):
     try:
         return planner.cloud_intent("deepseek", prompt, json.dumps(data, ensure_ascii=False))
     except RuntimeError as exc:
-        if str(exc) == "deepseek incomplete response":
+        failed_plan = (str(exc) == "deepseek request failed or returned invalid JSON"
+                       and isinstance(data, dict) and isinstance(data.get("inputs"), dict)
+                       and '"work"' in prompt)
+        if str(exc) == "deepseek incomplete response" or failed_plan:
             # Retry only inference, with no partial JSON carried over to the executor.
             fallbacks.append("compact")
             concise = (
                 prompt + "上次响应未完整返回。仅输出要求的紧凑JSON，解释字段不超过12字，完整保留数据和动作。"
             )
-            return planner.cloud_intent("deepseek", concise, json.dumps(data, ensure_ascii=False))
+            try:
+                return planner.cloud_intent("deepseek", concise, json.dumps(data, ensure_ascii=False))
+            except RuntimeError as retry:
+                if not failed_plan or str(retry) != str(exc):
+                    raise
         if not re.fullmatch(r"deepseek (request failed or returned invalid JSON|HTTP 5\d\d)", str(exc)):
             raise
     fallbacks.append("discovery" if prompt == PICK else "action")

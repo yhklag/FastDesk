@@ -106,7 +106,16 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
         if gui.GetClassName(picker) != "#32770":
             raise ValueError("Unexpected save window")
     if not e.picture_bound(source, roam.render(proc, root), ops):
-        raise ValueError("Changed image preview")
+        # A native modal can cover the canvas between the verified transform and file picker.
+        # Recheck the same owned picker. Only a fresh, independently checked export may be committed.
+        if (picker is None or event.get("method") != "canvas_context" or not event.get("preview_verified")
+                or event.get("preview_ops") != ops):
+            raise ValueError("Changed image preview")
+        owned(picker)
+        unchanged()
+        time.sleep(.12)
+        if not e.picture_bound(source, roam.render(proc, root), ops):
+            event["preview_obscured"] = True
     if picker is None:
         trigger()
         h = popup(root)
@@ -128,7 +137,7 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
     title = gui.GetWindowText(h)
     explicit = re.fullmatch(r"(?i)(?:(?:quick )?export|快速导出|导出)\s+\.?"+re.escape(path.suffix[1:]), title)
     if gui.GetClassName(h) != "#32770" or not (explicit or re.fullmatch(
-            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出)", title)):
+            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出|別形式で保存|名前を付けて保存)", title)):
         raise ValueError("Unexpected image file picker")
     controls = roam.children(h)
     field = roam.file_edit(h, controls)
@@ -161,6 +170,15 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
         else:
             raise ValueError("Incomplete image export")
         output = _output(staged)
+        if event.get("preview_obscured"):
+            for _ in range(6):
+                relay.active(proc, root)
+                if gui.IsWindowEnabled(root) and e.picture_bound(source, roam.render(proc, root), ops):
+                    event["preview_restored"] = True
+                    break
+                time.sleep(.1)
+            else:
+                raise ValueError("Missing post-dialog preview")
         if not e.completed_save(proof.image_matches, source, output, ops) or output != _output(staged):
             raise ValueError("Unexpected exported pixels")
         unchanged()

@@ -1,4 +1,4 @@
-"""Locate the document behind an owned floating palette and follow live image menus."""
+"""Locate the document behind an owned floating panel and follow live image menus."""
 
 import re
 import time
@@ -8,17 +8,21 @@ import win32gui as gui
 import proof
 import relay
 import roam
+import savesurface
 import soundpopup
 import studio
 
 
 _EFFECTS = {
-    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|向右旋转\s*90°?",
-    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|向左旋转\s*90°?",
-    "flip": r"(?:flip|mirror) vertical(?:ly)?|上下翻转|垂直翻转",
-    "mirror": r"(?:flip|mirror) horizontal(?:ly)?|左右翻转|水平翻转",
+    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|rotate right 90 degrees|向右旋转\s*90°?|右へ90度回転",
+    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|rotate left 90 degrees|向左旋转\s*90°?|左へ90度回転",
+    "half": r"rotate (?:image )?(?:by )?180(?:°| degrees)|旋转\s*180°?|180度回転",
+    "flip": r"(?:flip|mirror) vertical(?:ly)?|上下翻转|垂直翻转|上下反転",
+    "mirror": r"(?:flip|mirror) horizontal(?:ly)?|左右翻转|水平翻转|左右反転",
 }
 _SAVE = r"save (?:image|picture)(?: \(as\)| as)?(?:\.{3}|…)?|保存图像"
+_AS = r"(?:save(?: image)? as|另存为|別形式で保存|名前を付けて保存)(?:\.{3}|…)?"
+_INFO = r"(?i)\bEXIF|文件信息|ファイル情報|file info(?:rmation)?"
 
 
 def propose(state, ops, history):
@@ -26,7 +30,14 @@ def propose(state, ops, history):
                and history[0].get("before") != history[0]["after"])
     if (history and not refresh) or not ops or any(op not in _EFFECTS for op in ops):
         return False
-    return palette(state)
+    return palette(state) or inspector(state) or bool(
+        state.get("try_context") and state.get("view") == "editor" and len(state.get("windows", [])) == 1
+        and state.get("capability", {}).get("visible") == "source")
+
+
+def inspector(state):
+    return (state.get("view") == "popup" and len(state.get("windows", [])) == 2
+            and any(re.search(_INFO, label) for label in state.get("text", [])))
 
 
 def palette(state):
@@ -60,6 +71,95 @@ def _button(rows, name):
     return save[0]["hwnd"]
 
 
+def _context_item(rows, pattern):
+    commands = [r for r in rows if r["kind"] == "MenuItem" and r["enabled"] and r.get("invoke")]
+    hit = [r for r in commands if re.fullmatch(pattern, r["name"], re.I)]
+    if len(hit) != 1 or sum(bool(re.fullmatch(_AS, r["name"], re.I)) for r in commands) != 1:
+        raise ValueError("Missing or ambiguous image context action")
+    return hit[0]
+
+
+def _options(rows):
+    """Only accept a newly displayed lossless-compression panel, never a generic OK."""
+    labels = [r["name"] for r in rows if r["kind"] == "Text"]
+    spin = [r for r in rows if r["kind"] == "Spinner"]
+    buttons = [r for r in rows if r["kind"] == "Button" and r["enabled"] and r.get("invoke")]
+    title = r"(?i)save options|保存オプション|保存选项"
+    lossless = r"(?i)PNG(?:/TIFF)?\s*(?:compression|圧縮|压缩)\s*(?:\(0-9\))?"
+    lossy = r"(?i)JPEG(?:/WebP)?(?:/HEIC)?\s*(?:quality|品質|质量)\s*(?:\(0-100\))?"
+    if (len(labels) != len(spin) + 1 or sum(bool(re.fullmatch(title, s)) for s in labels) != 1
+            or sum(bool(re.fullmatch(lossless, s)) for s in labels) != 1
+            or any(not any(re.fullmatch(p, s) for p in (title, lossless, lossy)) for s in labels)
+            or any(r["kind"] not in ("Spinner", "Text", "Button") for r in rows)
+            or not spin or not all(str(r.get("text", "")).isdigit() for r in spin)
+            or sorted(r["name"].casefold() for r in buttons) != ["cancel", "ok"]):
+        raise ValueError("Unconfirmed image options")
+    return next(r for r in buttons if r["name"].casefold() == "ok")
+
+
+def _context_edit(app, bridge, source, path, ops, event, panel, digest):
+    """An owned metadata panel can remain active while the actual canvas hosts inline menus."""
+    import ensemble as e
+
+    _, proc, root = app
+    event.update(method="canvas_context", preview_ops=[])
+
+    def bound():
+        relay.active(proc, root)
+        windows = {root, panel} if panel else {root}
+        if (set(e.present(proc)) != windows or (panel and gui.GetWindow(panel, 4) != root)
+                or not gui.IsWindowEnabled(root) or source.samefile(path)
+                or any(f.resolve() != f or f.stat().st_nlink != 1 or relay.digest(f) != digest
+                       for f in (source, path))):
+            raise ValueError("Changed image context")
+
+    def rows():
+        bound()
+        return bridge.call(root)["rows"]
+
+    def tap(row):
+        bound()
+        e.point(proc, root, *e.seek.center(root, row))
+        event["actions"].append(row["name"])
+
+    def preview(steps):
+        for _ in range(6):
+            time.sleep(.08)
+            bound()
+            if e.picture_bound(source, roam.render(proc, root), steps):
+                return
+        raise ValueError("Unverified context edit")
+
+    preview([])
+    existing = {(r["kind"], r["name"]) for r in rows()}
+    for i, op in enumerate([*ops, "save"]):
+        bound()
+        if op == "save":
+            event["preview_verified"] = True
+        x, y = gui.GetClientRect(root)[2:]
+        studio.send(proc, root, x // 2, y // 2, right=True)
+        time.sleep(.18)
+        new = [r for r in rows() if (r["kind"], r["name"]) not in existing]
+        tap(_context_item(new, _AS if op == "save" else _EFFECTS[op]))
+        if op != "save":
+            preview(ops[:i + 1])
+            event["preview_ops"].append(op)
+    options = False
+    for _ in range(24):
+        time.sleep(.09)
+        pickers = [w for w in e.present(proc) if gui.GetClassName(w) == "#32770"]
+        if len(pickers) == 1 and gui.GetWindow(pickers[0], 4) == root and not gui.IsWindowEnabled(root):
+            savesurface.export(app, bridge, path, ops, event, None, picker=pickers[0])
+            event["pixels_verified"] = True
+            return
+        if not options and gui.IsWindowEnabled(root):
+            new = [r for r in rows() if (r["kind"], r["name"]) not in existing]
+            if any(r["kind"] == "Spinner" for r in new):
+                tap(_options(new))
+                options = True
+    raise ValueError("Missing context export destination")
+
+
 def edit(app, bridge, path, ops, event):
     import ensemble as e
 
@@ -70,6 +170,11 @@ def edit(app, bridge, path, ops, event):
             or not ops or any(op not in _EFFECTS for op in ops)):
         raise ValueError("Invalid image edit")
     original = relay.digest(source)
+    aux = [w for w in e.present(proc) if w != root]
+    if not aux and path.suffix.lower() == ".png":
+        return _context_edit(app, bridge, source, path, ops, event, None, original)
+    if len(aux) == 1 and re.search(_INFO, gui.GetWindowText(aux[0])) and path.suffix.lower() == ".png":
+        return _context_edit(app, bridge, source, path, ops, event, aux[0], original)
     event.update(method="floating_palette", preview_ops=[])
 
     def bound():

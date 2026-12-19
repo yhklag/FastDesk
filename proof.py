@@ -32,10 +32,10 @@ audio 只可用 reverse（整段时间倒放，声道顺序不变）、swap（�
 
 
 COMPUTE_RULES = """同一数值的上下界用两个并列条件，and 数组例子为 [[["-",2,3],">=",1],[["-",2,3],"<=",4]]。
-只有用户明确要求写入计算结果时才在对应 filters 文件规则中添加 compute。每个平面表格限一列。示例 {"header":1,"and":[],"compute":{"expr":["*",2,3],"insert":4,"name":"total","places":2}}。
+只有用户明确要求写入计算结果时才在对应 filters 文件规则中添加 compute。每个平面表格限一列。示例 {"header":1,"and":[],"compute":{"expr":["*",{"field":2},{"field":3}],"insert":4,"name":"total","places":2}}。
 按计算值筛选时用 ["result",">=",5]，按未舍入的值比较。表头行不参与计算，无表头的数值矩阵要从首行算起。逐行改写整列也需要该文件规则，and 可为空。
 关联的两份文件都必须有 filters 条目。多行条目的关联按 field_names 中的位置编号，不能用物理行号。示例：本条目第2个字段须属于清单首列已选值时，写 {"header":0,"and":[[2,"in","清单",1]]}。
-expr 为 [运算符,左操作数,右操作数]，仅 + - * /。整数代表原字段编号，数字字符串代表常量。至少一个原字段。insert 指新列序号，末尾追加用原列数加一，表头 name 必须逐字出自用户目标。覆盖已有列则用 replace 指定原列序号，省略 insert 和 name。仅按明确要求设置 places 小数位数，四舍五入。筛选和排序均按原字段编号，按计算结果排序时用 ["result","desc","number"] 或升序。"""
+expr 为 [运算符,左操作数,右操作数]，仅 + - * /。每个操作数必须是 {"field":正整数}（原字段）或 {"literal":"数字"}（常量），至少一个原字段。禁止裸数字。第二列除以 7 写 ["/",{"field":2},{"literal":"7"}]，第二列除以第七列写 ["/",{"field":2},{"field":7}]。无表头时也按原列序号。insert 指新列序号，末尾追加用原列数加一，表头 name 必须逐字出自用户目标。覆盖已有列则用 replace 指定原列序号，省略 insert 和 name。仅按明确要求设置 places 小数位数，四舍五入。筛选和排序均按原字段编号，按计算结果排序时用 ["result","desc","number"] 或升序。"""
 
 
 NUMERIC = r"[-+]?\d{1,20}(?:\.\d{1,12})?"
@@ -93,17 +93,28 @@ def compare(left, op, value):
 
 
 def arithmetic(row, expr):
-    if not isinstance(expr, list) or len(expr) != 3 or not any(type(x) is int for x in expr[1:]):
+    if not isinstance(expr, list) or len(expr) != 3:
         raise ValueError("Expected arithmetic over source fields")
     op, left, right = expr
 
     def operand(x):
-        value = column(row, x, "compute") if type(x) is int else x
+        # Retain the original int/str encoding for stored rules. Never infer a literal from a bad index.
+        if isinstance(x, dict):
+            if set(x) == {"field"} and type(x["field"]) is int:
+                x = x["field"]
+            elif set(x) == {"literal"} and type(x["literal"]) in (int, str):
+                x = str(x["literal"])
+            else:
+                raise ValueError("Invalid typed compute operand")
+        ref = type(x) is int
+        value = column(row, x, "compute") if ref else x
         if not isinstance(value, str) or ":" in value:
             raise ValueError("Expected a numeric field or literal")
-        return number(value)
+        return number(value), ref
 
-    a, b = operand(left), operand(right)
+    (a, first), (b, second) = operand(left), operand(right)
+    if not first and not second:
+        raise ValueError("Expected arithmetic over source fields")
     if op not in ("+", "-", "*", "/") or (op == "/" and not b):
         raise ValueError("Invalid arithmetic")
     with localcontext() as context:
@@ -758,6 +769,11 @@ def derive(goal, texts, sizes):
             reason = str(exc) if type(exc) is ValueError and re.fullmatch(r"[A-Za-z0-9 ,.-]{1,80}", str(exc)) else type(exc).__name__
             failures.append(reason)
             request.update(invalid=reason, previous=answer)
+            if "compute" in reason:
+                request["operand_repair"] = (
+                    '逐项核对 expr。field 只能引用存在的列。若目标直接给了运算数值，用 {"literal":"原数值"}。'
+                    '若目标引用了不存在的列，不得猜测或改成常量。'
+                )
             if conditional or branch_count:
                 request["repair"] = ("保留条件和两个分支。逐项核对数据源，表格条件只能引用 tables，"
                                      "媒体条件只能引用 numeric_fields 对应文件的具名属性，缺少依据时不要猜测。")

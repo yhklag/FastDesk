@@ -223,7 +223,12 @@ def resource_signals(path, meta):
                     with z.open(item) as f:
                         data = f.read(min(2 << 20, budget))
                     budget -= len(data)
-                    raw = data.lower().replace(b"\0", b"")
+                    raw = data.lower().replace(b"\0", b"").replace(b"&", b"")
+                    if re.search(rb"channel[ _]swap", raw) and b"invert" in raw and re.search(rb"select[ _]all", raw):
+                        hints.update(("waveform", "menu"))
+                    if (b"context menu" in raw and re.search(rb"(?:flip (?:horiz|vert)|rotate (?:left|right))", raw)
+                            and re.search(rb"save (?:as|image|changes)|ctrl\+s", raw)):
+                        hints.update(("context_edit", "geometry", "save"))
                     if re.search(rb"export (?:image|audio|as|selection|picture)|export (?:png|wav)|save a copy", raw):
                         hints.add("export")
                     if (all(s in raw for s in (b"qmenu", b"qaction", b"qmainwindow"))
@@ -308,7 +313,12 @@ def responsive_order(name, choices, pool, failures, learned):
     prefer_export = group is not TEXT_EXTENSIONS and ("wrong_type" in failures or any(
         stats.get("evidence", {}).get("wrong_type") for versions in learned.get("capabilities", {}).values()
         for formats in versions.values() for suffix, stats in formats.items() if suffix in RASTER | {".wav"}))
-    seen = seen or shared or prefer_export
+    # Treat two distinct unsuccessful releases as a tie-breaker, not a ban on other applications.
+    misses = [stats.get("evidence", {}) for versions in learned.get("capabilities", {}).values()
+              for formats in versions.values() for ext, stats in formats.items()
+              if ext in group and stats.get("unbound") and not stats.get("written")]
+    bias = sum(bool(v.get("missed_surface")) - bool(v.get("missed_menu")) for v in misses)
+    seen = seen or shared or prefer_export or abs(bias) >= 2
     if group is RASTER:
         seen = seen or any(stats.get("evidence", {}).get("menu_preview")
                            for versions in learned.get("capabilities", {}).values()
@@ -320,12 +330,18 @@ def responsive_order(name, choices, pool, failures, learned):
         accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
         editor = re.search(r"(?i)\b(?:image|photo|raster|audio|sound|wave) editor\b", pool[key].get("desc", ""))
         menu = "menu" in hints and (signal in hints or bool(accessible) or bool(editor))
+        if group is RASTER and pair and "context_edit" in hints:
+            return 4
         return int(pair) + 2 * menu
 
     if not seen and not failures:
         if group is TEXT_EXTENSIONS and any("native_buffer" in pool[k].get("signals", []) for k in choices):
-            return sorted(choices, key=lambda k: not (verified_output(name, k, pool, learned)
-                          or "native_buffer" in pool[k].get("signals", []))), dict(
+            def buffer_priority(k):
+                hints = pool[k].get("signals", [])
+                if verified_output(name, k, pool, learned):
+                    return 4
+                return 2 * ("multiline" in hints and "save" in hints) + ("native_buffer" in hints)
+            return sorted(choices, key=buffer_priority, reverse=True), dict(
                               seek="native_buffer", transferred=False, failures=[])
         if group is not TEXT_EXTENSIONS and any(map(media_hint, choices)):
             ordered = sorted(choices, key=lambda k: 6 if verified_output(name, k, pool, learned)
@@ -337,7 +353,8 @@ def responsive_order(name, choices, pool, failures, learned):
         if verified_output(name, key, pool, learned):
             return 8
         caps = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
-        if caps.get(fmt, {}).get("evidence", {}).get("startup"):
+        previous = caps.get(fmt, {}).get("evidence", {})
+        if previous.get("startup") or previous.get("binding"):
             return -2
         signals = pool[key].get("signals", [])
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
@@ -345,14 +362,21 @@ def responsive_order(name, choices, pool, failures, learned):
                 return -1
         if prefer_export and "export" in signals and (signal in signals or "menu" in signals):
             return 7
+        if group is TEXT_EXTENSIONS and "multiline" in signals and "save" in signals:
+            return 4 + int("native_buffer" in signals) + int(shared)
         if group is TEXT_EXTENSIONS and "native_buffer" in signals:
-            return 4 + int(shared)
+            return 3
         if group is not TEXT_EXTENSIONS and media_hint(key) >= 2:
-            return 2 + media_hint(key) + int(shared and "menu" in signals)
+            return 2 + media_hint(key) + int(shared and ("menu" in signals or "context_edit" in signals))
         return (2 * (signal in signals) + ("save" in signals if "commit" in failures else 0))
 
-    return sorted(choices, key=weight, reverse=True), dict(seek="export" if prefer_export else signal,
-                                                          transferred=seen, failures=list(failures))
+    def priority(key):
+        signals = pool[key].get("signals", [])
+        bonus = (1 if "menu" in signals else -1) * bias if signals and abs(bias) >= 2 else 0
+        return weight(key), bonus
+
+    return sorted(choices, key=priority, reverse=True), dict(seek="export" if prefer_export else signal,
+                                                             transferred=seen, failures=list(failures), menu_bias=bias)
 
 
 def elect(pool, goal, names, learned=None):
@@ -407,7 +431,7 @@ def elect(pool, goal, names, learned=None):
             def fallback(k):
                 version = caps.get(k, {}).get(str(pool[k]["version"]), {})
                 evidence = version.get(Path(n).suffix.lower(), {}).get("evidence", {})
-                failed_start = evidence.get("startup") and k not in proven[n]
+                failed_start = (evidence.get("startup") or evidence.get("binding")) and k not in proven[n]
                 return 2 if failed_start else int(bool(pool[k].get("reserve") and k not in proven[n]))
             ranked.sort(key=fallback)
         ranked.sort(key=lambda k: k not in proven[n])
@@ -717,12 +741,13 @@ def choose(cache, goal, names, exclude, memory, additional=None):
                     extra.update(buffer_signals(package_path, pool[k]))
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
-            if any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names):
+            if (any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names)
+                    or (any(Path(n).suffix.lower() == ".wav" for n in names) and appropriate("samples.png", pool[k]))):
                 try:
                     extra.update(resource_signals(package_path, pool[k]))
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
-            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export")
+            pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export", "context_edit")
                                   if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
@@ -1554,11 +1579,12 @@ def draft(goal, observed, memory):
         req["locator_request"] = (
             "如需选定单行，额外给该文件的 work 项添加 locator 字段，填写当前目标行唯一的可见单元格值，不含保留项。没有可靠值就省略。"
         )
-    instruction = PLAN
+    instruction = PLAN + " 每项的 effect 和 strategy 分别用一句短语，最多五十字。仅返回一个语法有效的 JSON 对象，先核对花括号配对。"
     if any(e.get("source_rows") for e in observed.values()):
         instruction += " 重要：凡是有source_rows的文件，可通过保留或筛掉原行实现时，在每个对应work项里必须增加字段keep，返回要留下的原始行号数组（整数，从1开始，保留中间空行，去掉多余首尾空行）。需要计算或重写的文件只写简明效果，keep给空数组，勿复述数据。"
     data = discovery.decide(instruction, req, [])
-    if re.search("若|如果|否则|根据.*判断|若是|或末段", str(data.get("work", {}))):
+    if any(re.search("若|如果|否则|根据.*判断|若是|或末段", str(item.get("effect", "")))
+           for item in data.get("work", {}).values() if isinstance(item, dict)):
         data = discovery.decide(
             instruction,
             dict(
@@ -3293,7 +3319,7 @@ def canvas_probe(path, frame, items, ops=()):
 
 def framed_preview(a, b):
     """Confirm a scaled canvas by its complete rectangle, including low-feature textures."""
-    if min(a.shape[:2]) < 120 or min(b.shape[:2]) < 120:
+    if min(a.shape[:2]) < 96 or min(b.shape[:2]) < 120:
         return False
     source = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
     if source.std() < 8:
@@ -3301,8 +3327,23 @@ def framed_preview(a, b):
     scene = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY)
     mask = (cv2.dilate(scene, None) - cv2.erode(scene, None) > 3).astype(np.uint8)
     edges = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if min(a.shape[:2]) < 120:
+        # Remove status text when seeking the boundary. Score the untouched pixels below.
+        opened = cv2.morphologyEx(scene, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+        edges = cv2.findContours(cv2.Canny(opened, 30, 70), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
     boxes = [cv2.boundingRect(c) for c in edges if len(c) >= 4 and cv2.contourArea(c) >= 14400]
-    for x, y, w, h in sorted(boxes, key=lambda r: r[2]*r[3], reverse=True)[:16]:
+    boxes = sorted(boxes, key=lambda r: r[2]*r[3], reverse=True)[:16]
+    # A status overlay can extend just one edge of a centered image. Recover its aspect
+    # from the two opposite edges and require the same full-frame and tile checks.
+    for x, y, w, h in boxes[:4]:
+        if min(w, h) < 120 or abs(2*x + w - b.shape[1]) > w * .08:
+            continue
+        for height in range(h - 2, h - 7, -1):
+            width = round(height * a.shape[1] / a.shape[0])
+            if width <= b.shape[1] and 0 <= w - width < w * .06:
+                for top in {y + 1, y + (h - height) // 2}:
+                    boxes.append(((b.shape[1] - width) // 2, top, width, height))
+    for x, y, w, h in boxes:
         if min(w, h) < 120 or abs(w * a.shape[0] / (h * a.shape[1]) - 1) > 0.025:
             continue
         # Selection handles may protrude along one axis. Try the centered original aspect too.
@@ -4075,6 +4116,12 @@ def run(tmp, x, port):
                     d["alternative_selection"] = True
                 if previous.get("soft_break") and n in texts:
                     d["prefer_soft_break"] = True
+            if n in pictures and d.get("capability", {}).get("visible") == "source":
+                context = any(stats.get("written") and stats.get("evidence", {}).get("context_export")
+                              for versions in memory.get("capabilities", {}).values() for formats in versions.values()
+                              for ext, stats in formats.items() if ext in RASTER)
+                if "context_edit" in pool[app].get("signals", []) or (context and not d["capability"].get("controls")):
+                    d["try_context"] = "verified elsewhere" if context else "menu vocabulary"
             log["views"][d["key"]] = d
         record()
 
@@ -4112,6 +4159,7 @@ def run(tmp, x, port):
         attempts_lock = threading.Lock()
         retry_precision = set()
         project_rates = {}
+        redraw_retry = set()
         working_digest = dict(prior)
 
         def bind(n, k, item):
@@ -4312,7 +4360,8 @@ def run(tmp, x, port):
                     record()
                     continue
             save(n, s)
-            if n in texts or (n in sizes and s[0] == a[2]) or (n in pictures and surfacechoice.palette(s[3])):
+            if (n in texts or (n in sizes and s[0] == a[2])
+                    or (n in pictures and (surfacechoice.palette(s[3]) or surfacechoice.inspector(s[3])))):
                 vis[n] = ex.submit(dict)
             else:
                 if loading:
@@ -4362,6 +4411,8 @@ def run(tmp, x, port):
             log["objectives"] = plan_text.result()
             log["overlapped_reason"] = parallel
         else:
+            if plan_text and plan_text.exception():
+                log["draft_failure"] = type(plan_text.exception()).__name__
             log["objectives"] = timed("reason", "both", draft, goal, seen, memory)
         if rules:
             try:
@@ -4441,12 +4492,56 @@ def run(tmp, x, port):
                     state["probe"].get("selection_feedback") or state["probe"].get("confirmed_tab")
                     or state.get("layout_keys") or "commit" in previous))
 
-        def route_audio(n, route):
+        def route_raster(path, ops, receipt):
+            # Bind a fresh instance on the same isolated desktop. No original audio or user path is exposed.
+            root = path.parent.parent
+            initial = relay.digest(path)
+            choices = rank_candidates(pool, path.name, [], memory)
+            choices, _ = responsive_order(path.name, choices, pool, [], memory)
+            for key in [k for k in choices if "geometry" in pool[k].get("signals", [])][:3]:
+                item = dict(id=key, version=str(pool[key]["version"]), name=path.name, helper=True,
+                            signals=pool[key]["signals"], started=seek.ms(start_at))
+                log["attempts"].append(item)
+                child = None
+                try:
+                    for other, (_, owned, hwnd) in list(apps.items()):
+                        if (other in pictures and selected[other] == key and states[other] is None
+                                and log["steps"][other] and log["steps"][other][-1].get("pixels_verified")
+                                and owned.poll() is None and roam.pid(hwnd) == owned.pid):
+                            owned.terminate()
+                            owned.wait(timeout=3)
+                            item["released_verified_document"] = other
+                    child, _ = start(cache, root, path.parent, pool[key], key, path.name)
+                    src = root / "inputs" / path.name
+                    hwnd = load_window(child, path.name, bridge, src, delivery=path, probe=item)
+                    item.update(bound=True, window_class=gui.GetClassName(hwnd))
+                    app = (path.name, child, hwnd)
+                    state = screen(app, bridge, root, 0, {path.name: root / key / "local",
+                                                           ("expected", path.name): ops})[3]
+                    if "context_edit" in pool[key].get("signals", []):
+                        state["try_context"] = "menu vocabulary"
+                    if not surfacechoice.propose(state, ops, []):
+                        raise ValueError("No matching native raster controls")
+                    receipt.update(helper=key, before=state["key"])
+                    surfacechoice.edit(app, bridge, path, ops, receipt)
+                    return
+                except (ValueError, RuntimeError, OSError, gui.error) as err:
+                    item["error"] = str(err)[:96]
+                    if receipt.get("actions") or not path.is_file() or relay.digest(path) != initial:
+                        raise
+                finally:
+                    if child and child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=3)
+                    item["ended"] = seek.ms(start_at)
+            raise ValueError("No verified sample raster editor")
+
+        def route_audio(n, route, native=False):
             name, proc, base = apps[n]
             state = states[n][3]
             desired = log["audit"]["audio"][n]
             if (states[n][0] != base or target(proc, base) != base or changed(work / n, prior[n])
-                    or not all(soundchoice.propose(state, [op], []) for _, op in route)):
+                    or (not native and not all(soundchoice.propose(state, [op], []) for _, op in route))):
                 raise ValueError("Lost audio route binding")
             relay.active(proc, base)
             key = selected[n]
@@ -4454,23 +4549,34 @@ def run(tmp, x, port):
             log["steps"][n].append(event)
 
             def perform(path, effect, receipt):
+                def apply_effect(app):
+                    if native:
+                        soundchoice.native_edit(app, path, [effect], receipt)
+                    else:
+                        soundchoice.edit(app, bridge, path, [effect], receipt)
+
                 if path == work / n:
-                    soundchoice.edit(apps[n], bridge, path, [effect], receipt)
+                    apply_effect(apps[n])
                     return
                 if n in apps:
                     previous = apps.pop(n)
                     if previous[1].poll() is None and roam.pid(previous[2]) == previous[1].pid:
                         previous[1].terminate()
                         previous[1].wait(timeout=3)
+                if native and effect == "reverse" and "reverse" not in event["observed_effects"]:
+                    pcmroute.raster_pass(path, route_raster, receipt)
+                    return
                 child, _ = start(cache, path.parent.parent, path.parent, pool[key], key, name)
                 try:
                     root = load_window(child, name, bridge, delivery=path, probe={})
-                    soundchoice.edit((name, child, root), bridge, path, [effect], receipt)
+                    apply_effect((name, child, root))
                 finally:
                     if child.poll() is None:
                         child.terminate()
                         child.wait(timeout=3)
 
+            if native:
+                event["observed_effects"] = soundchoice.native_effects(apps[n], work / n)
             pcmroute.execute(work / n, desired, route, perform, event)
 
         def ask(n):
@@ -4497,6 +4603,14 @@ def run(tmp, x, port):
                     return ex.submit(dict, matched="audio_track", expect="Verify timeline selection and export")
                 if state.get("single_clip"):
                     return ex.submit(dict, matched="audio_clip", expect="Verify clip edits and export")
+                if not history and sizes[n].get("bits") == 16 and states[n][0] == apps[n][2]:
+                    available = soundchoice.native_effects(apps[n], work / n)
+                    if available:
+                        if any("geometry" in d.get("signals", []) for d in pool.values()):
+                            available.append("sample_reverse")
+                        route = pcmroute.plan(objective["expected_audio"], sizes[n]["channels"], available)
+                        if route and route[0][1] in available:
+                            return ex.submit(dict, matched="pcm_route", route=route, native=True)
                 if audiomenu.propose(state, objective["expected_audio"], history):
                     return ex.submit(dict, matched="audio_menu", expect="Verify selected audio and effect receipts")
                 if soundpopup.propose(state, objective["expected_audio"], history):
@@ -4568,7 +4682,7 @@ def run(tmp, x, port):
                 for n in live:
                     if n not in pending:
                         pending[n] = ask(n)
-            for n in live:
+            for n in sorted(live, key=lambda name: name.lower().endswith(".wav")):
                 try:
                     job = pending.pop(n, None) or ask(n)
                     req = job.result()
@@ -4606,7 +4720,7 @@ def run(tmp, x, port):
                         save(n, None)
                         continue
                     if req.get("matched") == "pcm_route":
-                        nxt = timed("input", n, route_audio, n, req["route"])
+                        nxt = timed("input", n, route_audio, n, req["route"], req.get("native", False))
                     else:
                         nxt = timed(
                             "input", n, act, apps[n], states[n], req, bridge, log, out, text_cache, working_digest[n], work
@@ -4695,6 +4809,22 @@ def run(tmp, x, port):
                             s = timed("observe", n, screen, apps[n], bridge, out, 0, text_cache)
                             log["steps"][n].append(dict(before=s[3]["key"], actions=["reopen to match project clock"],
                                                         editor=selected[n], strategy="preserve sample frames"))
+                            save(n, s)
+                            continue
+                        except Exception as retry_error:
+                            failure = str(retry_error)[:100]
+                    # Retry a proved edit once on a fresh document when the modal disrupted visual confirmation.
+                    if ((n, editor) not in redraw_retry and failure in ("Changed image preview",
+                            "Missing post-dialog preview", "Unverified context edit", "Changed image context")
+                            and not changed(work / n, prior[n]) and log["steps"][n]):
+                        redraw_retry.add((n, editor))
+                        log["runs"].append(dict(name=n, editor=editor, replan="rebind after redraw", reason=failure))
+                        try:
+                            retire(n)
+                            apps[n] = timed("reselect", n, boot, n, editor)
+                            s = timed("observe", n, screen, apps[n], bridge, out, 0, text_cache)
+                            log["steps"][n].append(dict(before=s[3]["key"], actions=["reopen clean copy"],
+                                                        editor=selected[n], strategy="verify redrawn document"))
                             save(n, s)
                             continue
                         except Exception as retry_error:

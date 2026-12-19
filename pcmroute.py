@@ -1,6 +1,7 @@
 """Compose verified, native audio edits using lossless frame layouts of a PCM stream."""
 
 import hashlib
+import math
 import os
 import shutil
 import tempfile
@@ -21,6 +22,9 @@ def plan(ops, channels, available):
     edges = [(channels, op, mask) for op, mask in (("reverse", 1), ("swap", 2), ("invert", 4))
              if op in available]
     if channels == 2 and "reverse" in available:
+        edges.append((1, "reverse", 3))
+    elif channels == 2 and "sample_reverse" in available:
+        # A half-turn of a raster of interleaved samples reverses both axes of the PCM layout.
         edges.append((1, "reverse", 3))
     target = sum(1 << i for i, op in enumerate(("reverse", "swap", "invert")) if ops.count(op) % 2)
     queue = deque([(0, [])])
@@ -62,6 +66,51 @@ def _layout(source, dest, channels):
     with wave.open(str(dest), "rb") as stream:
         if stream.readframes(count) != raw:
             raise ValueError("Changed PCM layout payload")
+
+
+def raster_pass(path, perform, receipt):
+    """Encode one pixel per sample, retaining byte order. Only the editor may permute pixels."""
+    import numpy as np
+    from PIL import Image
+
+    original = _digest(path)
+    info = proof.audio_info(path)
+    if (not info or info["channels"] != 1 or info["bits"] != 16
+            or not 2 <= info["frames"] <= 2_000_000 or info["frames"] % 2):
+        raise ValueError("Expected interleaved pairs in a mono PCM view")
+    count = info["frames"]
+    width = max(2, math.isqrt(count * 5 // 3) // 2 * 2)
+    height = (count + width - 1) // width
+    pad = (width * height - count) // 2
+    with wave.open(str(path), "rb") as w:
+        params, raw = w.getparams(), w.readframes(count)
+    data = np.zeros((width * height, 3), dtype=np.uint8)
+    data[pad:pad + count, :2] = np.frombuffer(raw, dtype=np.uint8).reshape(count, 2)
+    data[:, 2] = data[:, 0] ^ data[:, 1]
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
+        root = Path(folder)
+        src = root / "inputs" / "samples.png"
+        dst = root / "delivery" / src.name
+        src.parent.mkdir()
+        dst.parent.mkdir()
+        Image.fromarray(data.reshape(height, width, 3)).save(src)
+        baseline = _digest(src)
+        shutil.copyfile(src, dst)
+        perform(dst, ["half"], receipt)
+        if (_digest(src) != baseline or _digest(dst) == baseline or not receipt["actions"]
+                or not proof.image_matches(src, dst, ["half"])):
+            raise ValueError("Unconfirmed raster permutation")
+        with Image.open(dst) as im:
+            pixels = np.asarray(im.convert("RGB")).reshape(-1, 3)
+        payload = pixels[pad:pad + count, :2].tobytes()
+        staged = root / path.name
+        with wave.open(str(staged), "wb") as w:
+            w.setparams(params)
+            w.writeframes(payload)
+        if _digest(path) != original or not proof.audio_matches(path, staged, ["reverse"]):
+            raise ValueError("Unconfirmed PCM permutation")
+        os.replace(staged, path)
+        receipt.update(pixel_count=count, raster_verified=True, padding=pad, raster_digest=_digest(dst).hex())
 
 
 def execute(path, ops, route, perform, event):

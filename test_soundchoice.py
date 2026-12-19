@@ -1,6 +1,7 @@
 """Grounded audio commands, document identity and parameter readback."""
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import soundchoice
 
@@ -68,3 +69,38 @@ class SoundChoiceTests(unittest.TestCase):
         for rows in ([], [cmd, cmd], [dict(cmd, enabled=False)], [dict(cmd, name="Reverse selected")]):
             with self.assertRaises(ValueError):
                 soundchoice._one(rows, "MenuItem", soundchoice._OPS["reverse"])
+
+    def test_live_region_commands_include_disabled_effects_but_require_unique_ids(self):
+        menu = [("Page > Select All", 1, True), ("File > Save", 2, False),
+                ("Edit > Channel Swap", 3, False), ("Edit > Invert", 4, False),
+                ("Edit > Plugins > Reverse", 5, True), ("Edit > Select All Files", 6, True)]
+        commands = soundchoice._commands(menu)
+        self.assertEqual(set(commands), {"select", "save", "swap", "invert"})
+        self.assertFalse(commands["swap"][2])
+        self.assertNotIn("swap", soundchoice._commands(menu + [("Edit > Swap Channels", 7, True)]))
+        self.assertNotIn("save", soundchoice._commands(menu + [("Edit > Cut", 2, True)]))
+
+    def test_menu_probe_requires_current_copy_and_matching_audio_metadata(self):
+        path = Path("delivery") / self.path
+        proc = Mock(args=[Path("editor.exe"), path])
+        proc.poll.return_value = None
+        app = (path.name, proc, 7)
+        menu = [("Edit > Select All", 1, True), ("File > Save", 2, False), ("Process > Reverse", 3, False)]
+        with (patch.object(soundchoice.roam, "private_desktop"),
+              patch.object(soundchoice.roam, "handles", return_value=[7]) as handles,
+              patch.object(soundchoice.roam, "menus", return_value=menu),
+              patch.object(soundchoice.gui, "GetMenu", return_value=1),
+              patch.object(soundchoice.gui, "GetWindowText") as title,
+              patch.object(soundchoice.proof, "audio_info", return_value=dict(rate=44100, bits=16))):
+            title.return_value = "trial.wav (44100.0 Hz 16 Bits/Sample)"
+            self.assertEqual(soundchoice.native_effects(app, path), ["reverse"])
+            for caption in ("btrial.wav", "trial.wav *", "trial.wav (48000 Hz 16 bit)",
+                            "trial.wav (44100 Hz 24 bit)", "trial.wav (unrelated)"):
+                title.return_value = caption
+                self.assertEqual(soundchoice.native_effects(app, path), [])
+            title.return_value = "trial.wav"
+            handles.return_value = [8, 7]
+            self.assertEqual(soundchoice.native_effects(app, path), [])
+            handles.return_value = [7]
+            proc.args = [Path("editor.exe"), self.path]
+            self.assertEqual(soundchoice.native_effects(app, path), [])

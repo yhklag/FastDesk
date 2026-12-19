@@ -40,6 +40,32 @@ class RouteTests(unittest.TestCase):
         self.assertFalse(pcmroute.plan(["swap"], 1, ["reverse"]))
         self.assertFalse(pcmroute.plan(["invert:1"], 2, ["reverse", "invert"]))
 
+    def test_raster_edge_needs_a_real_swap_and_an_observed_half_turn(self):
+        from PIL import Image
+
+        route = pcmroute.plan(["reverse", "invert"], 2, ["sample_reverse", "invert", "swap"])
+        self.assertEqual(route, [(2, "swap"), (2, "invert"), (1, "reverse")])
+        self.assertFalse(pcmroute.plan(["reverse"], 2, ["sample_reverse"]))
+        other = self.path.with_name("mono.wav")
+        pcmroute._layout(self.path, other, 1)
+        before = other.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unconfirmed raster"):
+            pcmroute.raster_pass(other, lambda *_: None, dict(actions=["click"]))
+        self.assertEqual(other.read_bytes(), before)
+
+        def turn(path, ops, event):
+            self.assertEqual(ops, ["half"])
+            with Image.open(path) as im:
+                edited = im.transpose(Image.Transpose.ROTATE_180)
+            edited.save(path)
+            event["actions"].append("half")
+
+        receipt = dict(actions=[])
+        pcmroute.raster_pass(other, turn, receipt)
+        self.assertTrue(receipt["raster_verified"])
+        with wave.open(str(other), "rb") as w:
+            self.assertEqual(w.readframes(14), b"".join(self.payload[i:i+2] for i in range(26, -1, -2)))
+
     def test_missing_gui_effect_leaves_delivery_unchanged(self):
         def no_op(path, op, receipt):
             receipt["actions"].append(op)

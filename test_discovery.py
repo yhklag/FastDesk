@@ -82,6 +82,23 @@ class DiscoveryTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Unsafe path"):
                         discovery.materialize(root, info, root / "staging")
 
+    def test_bad_plan_retries_inference_without_using_partial_output(self):
+        invalid = RuntimeError("deepseek request failed or returned invalid JSON")
+        attempts = []
+        with (patch.object(discovery.planner, "cloud_intent", side_effect=[invalid, {"work": {}}]) as model,
+              patch.object(discovery.planner, "structured") as local):
+            data = {"inputs": {"x": {"source_rows": {}}}}
+            self.assertEqual(discovery.decide('{"work":{}}', data, attempts), {"work": {}})
+            self.assertEqual(attempts, ["compact"])
+            self.assertEqual(model.call_args_list[0].args[2], model.call_args_list[1].args[2])
+            self.assertNotEqual(model.call_args_list[0].args[1], model.call_args_list[1].args[1])
+            local.assert_not_called()
+        with (patch.object(discovery.planner, "cloud_intent", side_effect=invalid) as model,
+              patch.object(discovery.planner, "structured", return_value={}) as local):
+            discovery.decide("actions", data, [])
+            model.assert_called_once()
+            local.assert_called_once()
+
     def test_local_recovery_only_for_unavailable_decision(self):
         attempts = []
         with (
