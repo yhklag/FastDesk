@@ -135,6 +135,15 @@ class MediaProofTests(unittest.TestCase):
             self.assertFalse(proof.column_layout_matches(bad, [",".join(header)], ["area,rate,cost,category"]))
         self.assertFalse(proof.column_layout_matches("在 rate 前增加列 cost", ["rate,rate"], ["cost,rate,rate"]))
 
+    def test_insertion_when_requested_name_comes_first(self):
+        header = ["unit", "width", "size", "pack"]
+        for goal, idx in [("新增 volume 紧跟 size，固定两位", 3), ("添加列 count 放在 width 左侧", 1),
+                          ("插入 tax 置于 pack 列右侧", 4), ("增加 fee 紧接 width", 2)]:
+            self.assertEqual(proof.insertion_requirement(goal, header)[1], idx)
+        self.assertIsNone(proof.insertion_requirement("新增 fee 紧跟 size_total", header))
+        self.assertFalse(proof.column_layout_matches("新增 volume 紧跟 size", [",".join(header)],
+                                                     ["unit,width,volume,size,pack"]))
+
     def test_field_and_literal_are_distinct_even_when_both_in_range(self):
         row = ["1", "21", "9", "3"]
         base = ["/", {"field": 2}]

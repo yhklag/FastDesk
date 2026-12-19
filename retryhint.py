@@ -19,6 +19,54 @@ def _shape(state):
             tuple(choice[:2] for choice in _options(state).values()))
 
 
+def appearance(image):
+    """Small, window-local luminance map for recognizing a revisited surface."""
+    return image.convert("L").resize((12, 8)).tobytes().hex()
+
+
+def revisited(state, history, views):
+    """Recognize a visually unchanged menu even after a redraw or handle change."""
+    def same(other):
+        if not other or any(state.get(k) != other.get(k) for k in ("size", "view", "title")):
+            return False
+        if not all(re.fullmatch("[0-9a-f]{192}", v.get("appearance", "")) for v in (state, other)):
+            return False
+        a, b = (bytes.fromhex(v["appearance"]) for v in (state, other))
+        return sum(abs(x-y) for x, y in zip(a, b)) <= 3 * len(a)
+
+    options = _options(state)
+    if len(options) < 2 or state.get("capability", {}).get("visible") in ("partial", "target"):
+        return {}
+    names = Counter(v[1] for v in options.values())
+    avoid = set()
+    for i in range(len(history)-1, max(-1, len(history)-17), -1):
+        step = history[i]
+        if any(step.get(k) for k in ("editor", "written", "confirmed_audio", "preview_verified",
+                                     "checkpoint_pixels", "rebound", "recovery", "commit")):
+            break
+        before = views.get(step.get("before"))
+        if len(step.get("actions", [])) != 1 or not same(before):
+            continue
+        action = step["actions"][0]
+        old = [v for v in _options(before).values() if v[1] == action]
+        if names[action] != 1 or len(old) != 1:
+            continue
+        abandoned = (i+1 < len(history) and history[i+1].get("actions") == ["esc"]
+                     and step.get("after") == history[i+1].get("before")
+                     and same(views.get(history[i+1].get("after"))))
+        if abandoned or (step.get("ineffective") and same(views.get(step.get("after")))):
+            avoid.update(k for k, opt in options.items() if opt[:2] == old[0][:2])
+    if not avoid:
+        return {}
+    prefer = [k for k, (role, name, x, y) in options.items()
+              if k not in avoid and names[name] == 1 and any(
+                  options[a][0] == role and min(abs(x-options[a][2]), abs(y-options[a][3])) <= 6
+                  for a in avoid)]
+    if prefer:
+        return dict(reason="revisited_menu", avoid=sorted(avoid), prefer=prefer)
+    return {}
+
+
 def assess(state, history, views):
     """Suggest untried siblings only. The caller must still ground and validate each operation."""
     options = _options(state)

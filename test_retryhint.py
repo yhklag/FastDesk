@@ -14,6 +14,20 @@ def trace(*labels):
 
 
 class RetryHintTests(unittest.TestCase):
+    def test_redrawn_menu_recalls_abandoned_branch_but_forgets_after_edit(self):
+        from PIL import Image
+        old = menu(0, "editor", {"1": "MenuItem Edit @20,10", "2": "MenuItem Tools @68,11"})
+        old["appearance"] = retryhint.appearance(Image.new("L", (64, 64), 110))
+        now = dict(old, key=2, items={"4": "MenuItem Edit @21,10", "5": "MenuItem Tools @71,11"},
+                   appearance=retryhint.appearance(Image.new("L", (64, 64), 112)))
+        history = trace("Edit", "esc")
+        views = {0: old, 1: menu(1, "popup", {}), 2: now}
+        hint = retryhint.revisited(now, history, views)
+        self.assertEqual((hint["avoid"], hint["prefer"]), (["4"], ["5"]))
+        self.assertFalse(retryhint.revisited(dict(now, appearance="00"*96), history, views))
+        history[-1]["preview_verified"] = True
+        self.assertFalse(retryhint.revisited(now, history, views))
+
     def test_file_type_mismatch_rebinds_only_current_controls(self):
         pick = dict(view="popup", title="Save project", windows=[["#32770", [600, 440]]],
                     transition=dict(action=["Save"]), items={"2": "Button Cancel @51,112",

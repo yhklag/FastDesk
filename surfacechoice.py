@@ -25,6 +25,99 @@ _AS = r"(?:save(?: image)? as|另存为|別形式で保存|名前を付けて保
 _INFO = r"(?i)\bEXIF|文件信息|ファイル情報|file info(?:rmation)?"
 
 
+def panel_label(label):
+    """Only this bounded command grammar can admit a slash in an editing label."""
+    return bool(re.fullmatch(
+        r"(?i)(?:transform|image|edit|图像|编辑|变换) > "
+        r"(?:(?:flip|mirror|rotate)\s*(?:/|and|&)\s*(?:flip|mirror|rotate)|翻转/旋转|旋转/翻转)(?:\.{3}|…)?", label))
+
+
+def _panel_entry(labels):
+    entries = [s for s in labels if panel_label(s) and relay.permitted(s)]
+    saves = [s for s in labels if relay.persist(s) and re.fullmatch(r"(?i)file > save|文件 > 保存", s)]
+    if len(entries) == len(saves) == 1:
+        return entries[0], saves[0]
+
+
+def _panel_options(rows):
+    """Read enabled presets. Numeric angles are predictions; the rendered canvas decides."""
+    choices = {}
+    for row in rows:
+        if not row.get("enabled") or row["kind"] != "RadioButton":
+            continue
+        text = row["name"].strip()
+        angle = re.fullmatch(r"(?i)(90|180|270)\s*(?:degrees?|°|度)", text)
+        if angle:
+            op = {"90": "cw", "180": "half", "270": "ccw"}[angle[1]]
+        else:
+            op = next((k for k, pattern in _EFFECTS.items() if re.fullmatch(pattern, text, re.I)), None)
+        if op:
+            choices.setdefault(op, []).append(row)
+    return {op: hits[0] for op, hits in choices.items() if len(hits) == 1}
+
+
+def _panel_move(proc, root, bridge, ops, observed, event):
+    import ensemble as e
+
+    for _ in range(30):
+        time.sleep(.04)
+        windows = e.present(proc)
+        if len(windows) == 1 and root not in windows:
+            break
+    else:
+        raise ValueError("Missing image transform dialog")
+    dialog = windows[0]
+
+    def view():
+        relay.active(proc, dialog)
+        if (gui.GetWindow(dialog, 4) != root or gui.IsWindowEnabled(root) or not gui.IsWindowEnabled(dialog)
+                or gui.GetClassName(dialog) != "#32770" or e.present(proc) != [dialog]):
+            raise ValueError("Unexpected transform popup")
+        return bridge.call(dialog)["rows"]
+
+    def click(row):
+        child = row.get("hwnd")
+        if (not child or not gui.IsChild(dialog, child) or roam.pid(child) != proc.pid
+                or not gui.IsWindowEnabled(child) or gui.GetClassName(child) != "Button"
+                or gui.GetWindowText(child).replace("&", "").strip() != row["name"].strip()):
+            raise ValueError("Stale image preset")
+        gui.PostMessage(child, 245, 0, 0)
+        event["actions"].append(row["name"].strip())
+
+    options = _panel_options(view())
+    step = _orientation({key: row["name"] for key, row in options.items()}, ops, observed)
+    if not step:
+        raise ValueError("No observed transform preset")
+    key = step["expect"]
+    choice = options[key]
+    event.setdefault("forecasts", []).append(dict(before=list(observed), expected=step["probe"], confirmed=False))
+    click(choice)
+    time.sleep(.1)
+    rows = view()
+    active = _panel_options(rows).get(key, {})
+    buttons = [r for r in rows if r["kind"] == "Button" and r["enabled"] and r["name"].lower() in ("ok", "确定")]
+    if active.get("hwnd") != choice["hwnd"] or not active.get("selected") or len(buttons) != 1:
+        raise ValueError("Unconfirmed image preset")
+    click(buttons[0])
+    for _ in range(30):
+        time.sleep(.04)
+        if gui.IsWindowEnabled(root) and e.present(proc) == [root]:
+            return step["probe"], step["final"]
+    raise ValueError("Unexpected popup after transform")
+
+
+def _expand_document(proc, root, name):
+    """A rotation can clip the image inside a child document. Expand only its own MDI frame."""
+    children = [(w, kind) for w, kind, _, _ in roam.children(root) if gui.IsWindowVisible(w)]
+    clients = [w for w, kind in children if kind.casefold() == "mdiclient"]
+    if len(clients) == 1 and roam.pid(clients[0]) == proc.pid:
+        docs = [w for w, _ in children if gui.GetParent(w) == clients[0]]
+        if (len(docs) == 1 and gui.GetWindowText(docs[0]).casefold() == name.casefold()
+                and roam.pid(docs[0]) == proc.pid and not gui.GetWindowLong(docs[0], -16) & 0x1000000):
+            gui.PostMessage(clients[0], 0x0225, docs[0], 0)  # WM_MDIMAXIMIZE
+            time.sleep(.12)
+
+
 def _native_step(labels, ops, observed):
     """Match unambiguous enabled image edits and ask the orientation planner for a single move."""
     import ensemble as e
@@ -45,14 +138,21 @@ def _native_step(labels, ops, observed):
     if "save" not in unique:
         return
     save = unique.pop("save")
+    step = _orientation(unique, ops, observed)
+    if step:
+        return unique[step["expect"]], step["probe"], step["final"], save
+
+
+def _orientation(unique, ops, observed):
+    import ensemble as e
+
     # Normalise synonyms only for the planner. Dispatch always uses the live, full label.
     names = dict(cw="rotate right", ccw="rotate left", half="rotate 180", mirror="flip horizontal", flip="flip vertical")
     state = dict(view="editor", items={op: "command " + label for op, label in unique.items()},
                  capability=dict(visible="partial" if observed else "source", observed=observed,
                                  controls={op: names[op] for op in unique}))
     step = e.visual_step(state, ops, [])
-    if step and step.get("probe") and step.get("expect") in unique:
-        return unique[step["expect"]], step["probe"], step["final"], save
+    return step if step and step.get('probe') and step.get('expect') in unique else None
 
 
 def _native_edit(app, bridge, source, path, ops, event, digest):
@@ -76,11 +176,13 @@ def _native_edit(app, bridge, source, path, ops, event, digest):
         relay.dispatch(proc, root, (label, keys[0]), bridge)
         event["actions"].append(label)
 
-    def preview(steps):
-        for _ in range(6):
+    def preview(steps, mdi=False):
+        for attempt in range(6):
             bound()
             if e.picture_bound(source, roam.render(proc, root), steps):
                 return
+            if mdi and attempt == 0:
+                _expand_document(proc, root, name)
             time.sleep(.08)
         raise ValueError("Unverified native canvas effect")
 
@@ -88,24 +190,37 @@ def _native_edit(app, bridge, source, path, ops, event, digest):
     for _ in range(7):  # at most eight distinct orientations
         labels = [s for s, key, enabled in relay.menu_paths(proc, root) if enabled and key is not None]
         step = _native_step(labels, ops, observed)
-        if not step:
+        panel = _panel_entry(labels) if not step and "gray" not in ops else None
+        if not step and not panel:
             if not observed:
                 return False
             raise ValueError("Lost native transform route")
         if not observed:
-            preview([])
-            event.update(method="canvas_menu", preview_ops=[])
-        label, predicted, final, save = step
-        forecast = dict(before=list(observed), expected=list(predicted), confirmed=False)
-        event.setdefault("forecasts", []).append(forecast)
-        dispatch(label)
+            preview([], panel)
+            event.update(method="canvas_panel" if panel else "canvas_menu", preview_ops=[])
+        if panel:
+            label, save = panel
+            dispatch(label)
+            predicted, final = _panel_move(proc, root, bridge, ops, observed, event)
+        else:
+            label, predicted, final, save = step
+            forecast = dict(before=list(observed), expected=list(predicted), confirmed=False)
+            event.setdefault("forecasts", []).append(forecast)
+            dispatch(label)
         time.sleep(.07)
-        preview(predicted)
-        forecast["confirmed"] = True
+        preview(predicted, panel)
+        event["forecasts"][-1]["confirmed"] = True
         event["preview_ops"] = observed = predicted
         if final:
             event["preview_verified"] = True
-            savesurface.export(app, bridge, path, ops, event, lambda: dispatch(save))
+            if panel:
+                dispatch(save)
+                if (not e.completed_save(proof.image_matches, source, path, ops)
+                        or relay.digest(source) != digest or e.present(proc) != [root]):
+                    raise ValueError("Unconfirmed image preset save")
+                event.update(written=True, save_verified=True, saved_digest=relay.digest(path))
+            else:
+                savesurface.export(app, bridge, path, ops, event, lambda: dispatch(save))
             event["pixels_verified"] = True
             return True
     raise ValueError("Unresolved native canvas orientation")
@@ -119,7 +234,7 @@ def propose(state, ops, history):
     if (state.get("view") == "editor" and len(state.get("windows", [])) == 1
             and state.get("capability", {}).get("visible") in (None, "source") and not state.get("project")):
         labels = [s[8:] for s in state.get("items", {}).values() if s.startswith("command ")]
-        if _native_step(labels, ops, []):
+        if _native_step(labels, ops, []) or ("gray" not in ops and _panel_entry(labels)):
             return True
     return palette(state) or inspector(state) or bool(
         state.get("try_context") and state.get("view") == "editor" and len(state.get("windows", [])) == 1
@@ -213,8 +328,8 @@ def _context_edit(app, bridge, source, path, ops, event, panel, digest):
         e.point(proc, root, *e.seek.center(root, row))
         event["actions"].append(row["name"])
 
-    def preview(steps):
-        for _ in range(6):
+    def preview(steps, mdi=False):
+        for attempt in range(6):
             time.sleep(.08)
             bound()
             if e.picture_bound(source, roam.render(proc, root), steps):

@@ -235,7 +235,8 @@ def save_command(paths):
     """Accept a single enabled in-place save, never Save As or Save All."""
     hits = [(name, cmd) for name, cmd, enabled in paths if enabled
             and type(cmd) is int and 0 < cmd <= 65535
-            and name.casefold() in ("file > save", "文件 > 保存")]
+            and name.casefold() in ("file > save", "文件 > 保存", "fichier > enregistrer",
+                                    "datei > speichern", "archivo > guardar", "file > salva")]
     return hits[0] if len(hits) == 1 else None
 
 

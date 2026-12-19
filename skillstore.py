@@ -29,7 +29,8 @@ def failure_cause(error):
 
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
-              "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending"}
+              "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
+              "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render"}
 
 
 def _count(counts, key):
@@ -96,6 +97,8 @@ def _record(memory, trace, lesson):
             if attempt.get("error"):
                 cause = failure_cause(attempt["error"])
                 _count(counts, cause)
+                if attempt.get("import", {}).get("method") == "no unique open control":
+                    _count(counts, "missing_picker")
                 if cause == "binding" and attempt.get("import", {}).get("path_verified"):
                     _count(counts, "import_pending")
                 if cause in ("binding", "startup") and attempt.get("signals"):
@@ -127,11 +130,18 @@ def _record(memory, trace, lesson):
             for e in events[begin:]:
                 if e.get("editor") and e["editor"] != app:
                     break
+                if e.get("buffer_verified") and not e.get("written"):
+                    _count(counts, "buffer_unsaved")
+                    break
                 if e.get("preview_verified") and not e.get("pixels_verified"):
                     _count(counts, "preview_blocked")
                     break
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            for method, proof in (("document_buffer", "buffer_verified"), ("canvas_panel", "pixels_verified"),
+                                  ("clip render", "samples_verified")):
+                if any(e.get("method") == method and e.get(proof) and e.get("written") for e in events[start:]):
+                    _count(counts, method.replace(" ", "_"))
             if any(e.get("method") == "canvas_context" and e.get("preview_verified") and e.get("pixels_verified")
                    and e.get("export_verified") for e in events[start:]):
                 _count(counts, "context_export")
