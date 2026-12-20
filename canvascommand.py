@@ -213,6 +213,7 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
 
     visual = event["visual"] = {}
     first, band = _view(app, child, source, ops)
+    original_band = band
     visual.update(before=first, clean=_fingerprint(band))
     if first == "target":
         raise ValueError("Unexpected canvas target before edit")
@@ -235,7 +236,10 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
     if first == "source" and current == "target":
         event["preview_verified"] = True
     elif band is not None and visual["clean"] and visual["dirty"] != visual["clean"]:
-        if learned_caption:
+        # The same unchanged suffix can prove insertion before save as well as removal after it.
+        if size == target and _marker_removed(band, original_band):
+            visual["marker_inserted"] = True
+        elif learned_caption:
             visual["learned"] = True
         elif read_caption:
             visual["model"] = read_caption(band)

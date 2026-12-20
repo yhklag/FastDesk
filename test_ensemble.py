@@ -12,6 +12,163 @@ import ensemble
 import stagebench
 
 
+class ImportDialogTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = folder / "delivery" / "page.csv"
+        self.source = folder / "inputs" / self.path.name
+        for p in self.path, self.source:
+            p.parent.mkdir()
+            p.write_text("a,b", encoding="utf8")
+        self.proc = Mock(pid=42)
+        self.proc.poll.return_value = None
+        self.event = {}
+        self.rows = [dict(kind="MenuItem", name="File", enabled=True)]
+        self.controls = [(4, "Edit", 1152, []), (5, "Button", 1, [])]
+
+        def mock(obj, key, value=None, **kw):
+            return self.enterContext(patch.object(obj, key, return_value=value, **kw))
+
+        mock(ensemble.time, "sleep")
+        mock(ensemble.roam, "private_desktop")
+        mock(ensemble.relay, "active")
+        mock(ensemble.roam, "menus", [])
+        self.open = mock(ensemble.menuview, "command", True)
+        self.wins = mock(ensemble.roam, "handles", [3])
+        self.children = mock(ensemble.roam, "children", self.controls)
+        self.field = mock(ensemble.roam, "file_edit", 4)
+        self.replace = mock(ensemble.roam, "replace")
+        self.read = mock(ensemble.relay.native, "read_value", str(self.path))
+        self.owner = mock(ensemble.gui, "GetAncestor", 1)
+        self.target = mock(ensemble, "target", 3)
+        self.pid = mock(ensemble.roam, "pid", 42)
+        mock(ensemble.gui, "GetClassName", "#32770")
+        mock(ensemble.gui, "IsWindowEnabled", True)
+        mock(ensemble.gui, "IsWindow", True)
+        self.child = mock(ensemble.gui, "IsChild", True)
+        self.title = mock(ensemble.gui, "GetWindowText", "Open")
+        self.send = mock(ensemble.gui, "PostMessage")
+
+    def dispatch(self):
+        return ensemble.import_copy(self.proc, 1, self.rows, self.path, self.event, Mock())
+
+    def test_late_dialog_continues_original_request(self):
+        self.wins.side_effect = [[]] * 46 + [[3]] * 8
+        self.assertTrue(self.dispatch())
+        self.open.assert_called_once()
+        self.replace.assert_called_once_with(4, str(self.path))
+        self.send.assert_called_once()
+        self.assertTrue(self.event["path_verified"])
+        self.assertTrue(self.event["extended"])
+
+    def test_button_allows_slow_dialog_but_never_clicks_twice(self):
+        self.wins.side_effect = [[]] * 37 + [[3]] * 8
+        self.rows = [dict(kind="Button", name="Open", enabled=True)]
+        with patch.object(ensemble.relay, "tap") as tap:
+            self.assertTrue(self.dispatch())
+        self.assertEqual(self.event["method"], "button")
+        self.assertEqual(self.event["first_dialog"], 38)
+        tap.assert_called_once()
+        self.open.assert_not_called()
+        self.send.assert_called_once()
+
+    def test_partial_controls_can_finish_without_second_open(self):
+        self.children.side_effect = [self.controls[:1]] + [self.controls] * 5
+        self.assertTrue(self.dispatch())
+        self.open.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_foreign_or_conflicting_window_is_never_typed_into(self):
+        for endpoint, value in ((self.owner, lambda w, k: w), (self.target, lambda *a: 7),
+                                (self.pid, lambda h: 77 if h == 4 else 42),
+                                (self.child, lambda *a: False), (self.wins, lambda p: [3, 6]),
+                                (self.title, lambda h: "Save" if h == 3 else "Open")):
+            with self.subTest(value=value):
+                self.event = {}
+                endpoint.side_effect = value
+                with self.assertRaises(ValueError):
+                    self.dispatch()
+                endpoint.side_effect = None
+                self.replace.assert_not_called()
+                self.send.assert_not_called()
+
+    def test_path_and_control_rechecked_before_submit(self):
+        self.read.side_effect = [str(self.path), "different"]
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.send.assert_not_called()
+        self.assertNotIn("path_verified", self.event)
+
+    def test_changed_field_or_copy_is_rejected(self):
+        for change in (lambda: setattr(self.field, "return_value", 7),
+                       lambda: self.path.write_text("other", encoding="utf8")):
+            self.event = {}
+            self.field.return_value = 4
+            self.replace.side_effect = lambda *args: change()
+            with self.assertRaises(ValueError):
+                self.dispatch()
+            self.send.assert_not_called()
+
+    def test_unconfirmed_dispatch_is_never_sent_twice(self):
+        self.wins.return_value = []
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.open.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_partial_picker_cannot_be_treated_as_missing(self):
+        self.field.return_value = None
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.assertEqual(self.event["phase"], "incomplete")
+        self.replace.assert_not_called()
+
+    def test_restart_requires_retired_untouched_picker_and_original_files(self):
+        import hashlib
+
+        digest = hashlib.sha256(self.path.read_bytes()).digest()
+        receipt = dict(method="observed menu", phase="missing", retired=True)
+        retry = ensemble._retry_picker
+        self.assertTrue(retry(self.path, digest, receipt))
+        for method in ("button", "menu"):
+            self.assertTrue(retry(self.path, digest, dict(receipt, method=method)))
+        for change in (dict(method="file drop"), dict(drop_sent=True), dict(phase="incomplete"), dict(phase="unexpected"),
+                       dict(phase="typing"), dict(phase="submitting"), dict(retired=False),
+                       dict(path_verified=True), dict(touched=True)):
+            self.assertFalse(retry(self.path, digest, dict(receipt, **change)))
+        for path in self.path, self.source:
+            data = path.read_bytes()
+            path.write_bytes(b"changed")
+            self.assertFalse(retry(self.path, digest, receipt))
+            path.write_bytes(data)
+        self.path.unlink()
+        self.assertFalse(retry(self.path, digest, receipt))
+
+    def test_invalid_handle_never_reopens_pending_request(self):
+        for phase in ("dispatching", "waiting", "typing", "submitting"):
+            with self.assertRaisesRegex(ValueError, "binding"):
+                ensemble.load_window(self.proc, self.path.name, Mock(), delivery=self.path,
+                                     probe={"import": {"phase": phase}})
+        self.open.assert_not_called()
+        self.replace.assert_not_called()
+
+    def test_no_restart_after_unexpected_popup_or_incomplete_field(self):
+        self.wins.side_effect = [[8]] + [[]] * 65
+        with patch.object(ensemble.gui, "GetClassName", return_value="Other"), self.assertRaises(ValueError):
+            self.dispatch()
+        self.assertEqual(self.event["phase"], "unexpected")
+        self.replace.assert_not_called()
+
+    def test_disappearing_dialog_does_not_accept_replacement(self):
+        self.field.side_effect = [None, 4, 4, 4]
+        self.wins.side_effect = [[3], [6], [6], [6]]
+        with self.assertRaises(ValueError):
+            self.dispatch()
+        self.replace.assert_not_called()
+
+
 class InitialObservationTests(unittest.TestCase):
     def setUp(self):
         self.image = Image.new("RGB", (420, 360), "white")

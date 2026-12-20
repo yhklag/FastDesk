@@ -3816,6 +3816,51 @@ def import_offer(label, suffix):
         rf"(?:打开|添加|载入|导入|加载)(?:{medium})?(?:文件)?)", name))
 
 
+def _picker_controls(p, root, dialog):
+    if (not gui.IsWindow(root) or roam.pid(root) != p.pid or roam.pid(dialog) != p.pid
+            or gui.GetAncestor(dialog, 3) != gui.GetAncestor(root, 3)):
+        raise ValueError("Foreign import dialog")
+    if re.search(r"(?i)save|export|overwrite|保存|导出|覆盖", gui.GetWindowText(dialog)):
+        raise ValueError("Unconfirmed import dialog")
+    entries = roam.children(dialog)
+    buttons = [c for c, kind, number, _ in entries if kind == "Button" and number == 1]
+    if len(buttons) > 1:
+        raise ValueError("Ambiguous import button")
+    field = roam.file_edit(dialog, entries)
+    if not field or not buttons or not gui.IsWindowEnabled(buttons[0]):
+        return None
+    button, = buttons
+    if seek.label(gui.GetWindowText(button)) not in (
+            "open", "import", "add", "打开", "导入", "添加", "ouvrir", "öffnen", "abrir", "apri"):
+        raise ValueError("Unconfirmed import dialog")
+    relay.active(p, dialog)
+    if (target(p, root) != dialog or not all(gui.IsChild(dialog, c) and gui.IsWindowEnabled(c)
+                                             and roam.pid(c) == p.pid for c in (field, button))):
+        raise ValueError("Changed import dialog")
+    return field, button
+
+
+def _retry_picker(path, initial, event):
+    """Only a retired process that never reached a file field can start over."""
+    if (event.get("phase") != "missing" or event.get("method") not in ("observed menu", "button", "menu")
+            or event.get("drop_sent") or not event.get("retired") or event.get("path_verified") or event.get("touched")):
+        return False
+    source = path.parent.parent / "inputs" / path.name
+    try:
+        return (path.parent.name == "delivery" and not source.samefile(path)
+                and all(p.is_file() and p.resolve() == p and p.stat().st_nlink == 1
+                        and hashlib.sha256(p.read_bytes()).digest() == initial for p in (path, source)))
+    except OSError:
+        return False
+
+
+def _import_identity(path):
+    st = path.stat()
+    if path.resolve() != path or st.st_nlink != 1 or not path.is_file():
+        raise ValueError("Unbound import copy")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def import_copy(p, h, rows, path, event, bridge=None):
     """Choose a discovered opening control and verify the owned file dialog before input."""
     roam.private_desktop()
@@ -3826,6 +3871,10 @@ def import_copy(p, h, rows, path, event, bridge=None):
             or not path.is_file() or path.resolve().parent != path.parent.resolve()
             or suffix not in RASTER | {".wav"} | TEXT_EXTENSIONS):
         raise ValueError("Unbound import copy")
+    if event.get("phase") or event.get("path_verified"):
+        raise ValueError("Duplicate import request")
+    original = _import_identity(path)
+    event["phase"] = "dispatching"
     controls = [r for r in rows if r["enabled"] and r["kind"] in ("Button", "SplitButton")
                 and import_offer(r["name"], suffix)]
     direct = [(label, cmd) for label, cmd, on in roam.menus(h) if on and
@@ -3841,38 +3890,51 @@ def import_copy(p, h, rows, path, event, bridge=None):
           and menuview.command(p, h, bridge, menuview.FILES, menuview.OPEN, event)):
         event["method"] = "observed menu"
     elif suffix != ".wav" or not miximport.reveal(p, h, rows, path, event, bridge):
-        event["method"] = "no unique open control"
+        event.update(method="no unique open control", phase="no picker")
         return False
-    for _ in range(46 if event.get("method") == "observed menu" else 20):
-        time.sleep(0.07)
-        dialogs = [w for w in roam.handles(p) if w != h and gui.GetClassName(w) == "#32770"]
-        if len(dialogs) != 1:
+    # Keep observing this command. Never click Open again on the same process.
+    observed = event.get("method") in ("observed menu", "button", "menu")
+    seen = None
+    unexpected = False
+    event["phase"] = "waiting"
+    for attempt in range(66 if observed else 20):
+        if attempt == 46:
+            event["extended"] = True
+        time.sleep(.07)
+        windows = [w for w in roam.handles(p) if w != h]
+        dialogs = [w for w in windows if gui.GetClassName(w) == "#32770"]
+        event["polls"] = attempt + 1
+        if len(dialogs) > 1:
+            raise ValueError("Ambiguous import dialog")
+        if not dialogs:
+            unexpected |= bool(windows)
             continue
-        w = dialogs[0]
-        if gui.GetAncestor(w, 3) != gui.GetAncestor(h, 3):
-            raise ValueError("Foreign import dialog")
-        entries = roam.children(w)
-        field = roam.file_edit(w, entries)
-        if not field:
+        w, = dialogs
+        if seen is not None and seen != w:
+            raise ValueError("Replaced import dialog")
+        seen = w
+        event.setdefault("first_dialog", attempt + 1)
+        controls = _picker_controls(p, h, w)
+        if controls is None:
             continue
-        buttons = [c for c, kind, number, _ in entries if kind == "Button" and number == 1
-                   and gui.IsWindowEnabled(c) and seek.label(gui.GetWindowText(c))
-                   in ("open", "import", "add", "打开", "导入", "添加", "ouvrir", "öffnen", "abrir", "apri")]
-        if len(buttons) != 1 or re.search(r"(?i)save|export|overwrite|保存|导出|覆盖", gui.GetWindowText(w)):
-            raise ValueError("Unconfirmed import dialog")
-        relay.active(p, w)
+        field, button = controls
+        event["phase"] = "typing"
+        if _import_identity(path) != original:
+            raise ValueError("Changed import copy")
+        event["touched"] = True
         roam.replace(field, str(path))
-        if relay.native.read_value(field, 512) != str(path) or roam.pid(buttons[0]) != p.pid:
+        if relay.native.read_value(field, 512) != str(path):
             raise ValueError("Import path readback mismatch")
-        relay.active(p, w)
-        if (gui.GetAncestor(w, 3) != gui.GetAncestor(h, 3) or target(p, h) != w
-                or not all(gui.IsChild(w, c) and gui.IsWindowEnabled(c) and roam.pid(c) == p.pid
-                           for c in (field, buttons[0]))):
-            raise ValueError("Changed import dialog")
-        gui.PostMessage(buttons[0], 245, 0, 0)
-        event["path_verified"] = True
+        if ([d for d in roam.handles(p) if d != h and gui.GetClassName(d) == "#32770"] != [w]
+                or _picker_controls(p, h, w) != controls or _import_identity(path) != original
+                or relay.native.read_value(field, 512) != str(path)):
+            raise ValueError("Changed import dialog or copy")
+        event["phase"] = "submitting"
+        gui.PostMessage(button, 245, 0, 0)
+        event.update(path_verified=True, phase="submitted")
         return True
-    return False
+    event["phase"] = "incomplete" if seen is not None else "unexpected" if unexpected else "missing"
+    raise ValueError("Import binding timeout: " + event["phase"])
 
 
 def imported_audio(rows, path):
@@ -3957,6 +4019,8 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
         probe = {}
     receipt = probe.get("import", {})
     opened = attempted = bool(receipt.get("path_verified"))
+    if (receipt.get("drop_sent") or receipt.get("phase") not in (None, "no picker")) and not opened:
+        raise ValueError("Unconfirmed import binding")
     if opened and receipt.get("method") == "audio menu":
         limit = started + 8
     expanded = set()
@@ -4864,6 +4928,8 @@ def run(tmp, x, port):
                 if p.poll() is None:
                     p.terminate()
                     p.wait(timeout=3)
+                if p.poll() is not None and item.get("import", {}).get("phase") == "missing":
+                    item["import"]["retired"] = True
                 raise
 
         def boot(n, k=None, depth=0):
@@ -4923,6 +4989,8 @@ def run(tmp, x, port):
                                             break
                                     else:
                                         raise ValueError("Reopened content does not match source")
+                                else:
+                                    raise ValueError("Reopened import binding not verified")
                             if docbuffer.value_field(evidence, texts[n]):
                                 item["probe"] = dict(control=True, trial="verified value", source_verified=True)
                             else:
@@ -4957,6 +5025,12 @@ def run(tmp, x, port):
                         log["runs"].append(dict(name=n, replan=reason, order=available))
                     if working_digest[n] != prior[n]:
                         retire(n)
+                    elif (not log["steps"][n] and seek.ms(start_at) < 45000
+                          and sum(t["id"] == candidate for t in log["attempts"]) == 1
+                          and _retry_picker(work / n, prior[n], item.get("import", {}))):
+                        log["runs"].append(dict(name=n, retry_binding=candidate, replan="missing picker after retirement"))
+                        remaining.insert(0, candidate)
+                        k = candidate
                     elif (item.get("empty_library") and last == "Empty local library requires rescan"
                           and sum(t["id"] == candidate for t in log["attempts"]) < 2
                           and not changed(work / n, prior[n])):

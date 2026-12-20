@@ -64,13 +64,15 @@ class CanvasCommandTests(unittest.TestCase):
                 canvas._active(app, path)
 
     def _exercise(self, *, undo=True, dimensions=(2, 3), drift=False, corrupt=False,
-                  frames=None, prediction=None):
+                  frames=None, prediction=None, square=False):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             source = Path(directory).resolve() / "inputs" / "clip.png"
             path = source.parent.parent / "delivery" / source.name
             path.parent.mkdir()
             source.parent.mkdir()
-            image = Image.new("RGBA", (3, 2), (12, 24, 60, 120))
+            if square:
+                dimensions = (3, 3)
+            image = Image.new("RGBA", (3, 3) if square else (3, 2), (12, 24, 60, 120))
             image.putpixel((0, 1), (38, 29, 70, 255))
             image.save(source)
             shutil.copyfile(source, path)
@@ -205,6 +207,19 @@ class CanvasCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale canvas"):
             self._exercise(frames=["source", "unknown", "blank", "unknown"])
         self.assertEqual(self.commands, [70])
+
+    def test_unchanged_dimensions_and_visual_insertion_avoid_inference(self):
+        self._exercise(frames=["blank"] * 3, prediction="marked", square=True)
+        visual = self.event["visual"]
+        self.assertTrue(visual["marker_inserted"] and visual["marker_removed"])
+        self.assertTrue(visual["cycle"])
+        self.assertNotIn("model", visual)
+        self.assertNotIn("preview_verified", self.event)
+
+    def test_no_fast_path_on_changed_dimensions(self):
+        self._exercise(frames=["blank"] * 3, prediction="marked")
+        self.assertEqual(self.event["visual"]["model"], "marked")
+        self.assertNotIn("marker_inserted", self.event["visual"])
 
     def test_only_matching_lossless_output_commits(self):
         self._exercise()
