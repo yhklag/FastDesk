@@ -3,12 +3,111 @@
 import shutil
 import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 import ensemble
 import stagebench
+
+
+class InitialObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.image = Image.new("RGB", (420, 360), "white")
+        self.proc = Mock(pid=8)
+        self.proc.poll.return_value = None
+        self.rows = [
+            dict(kind="Edit", name="", enabled=True, write=True, text="One\nTwo", focusable=True, focused=True),
+            dict(kind="MenuItem", enabled=True, name="File"),
+            dict(kind="Button", enabled=True, name="Select All", invoke=True),
+            dict(kind="Button", enabled=True, name="Save", invoke=True),
+        ]
+        self.choices = {i: (r["name"], i * 20, 15, r["kind"], None) for i, r in enumerate(self.rows) if i}
+        self.lines = ["One", "Two"]
+
+    def test_document_needs_unique_active_buffer_and_visible_controls(self):
+        ready = ensemble._document_observed
+        self.assertTrue(ready(self.rows, self.lines, self.choices))
+        self.assertFalse(ready(self.rows, self.lines[::-1], self.choices))
+        for other in (dict(self.rows[0], text="other"), dict(kind="TreeItem"), dict(kind="TabItem")):
+            self.assertFalse(ready(self.rows + [other], self.lines, self.choices))
+        for index in (1, 2, 3):
+            choices = {k: v for k, v in self.choices.items() if k != index}
+            self.assertFalse(ready(self.rows, self.lines, choices))
+        self.rows[0]["focused"] = False
+        self.assertFalse(ready(self.rows, self.lines, self.choices))
+
+    def test_tab_reuse_requires_window_title_dimensions_and_pixels(self):
+        with patch.object(ensemble.roam, "render", return_value=self.image), patch.object(
+                ensemble, "ocr", return_value=["live"]) as read:
+            job = Future()
+            job.set_result(["early"])
+            key, _ = ensemble._tab_frame(self.proc, 11, "Title")
+            self.assertEqual(ensemble._tab_labels(self.proc, 11, "Title", (key, job), {}), ["early"])
+            read.assert_not_called()
+            for index, other in enumerate((9, 12, "Other", (420, 501), b"changed")):
+                old = key[:index] + (other,) + key[index + 1:]
+                receipt = {}
+                self.assertEqual(ensemble._tab_labels(self.proc, 11, "Title", (old, job), receipt), ["live"])
+                self.assertEqual(receipt["tab_scan"], "changed")
+            self.assertEqual(read.call_count, 5)
+
+    def test_queued_or_failed_ocr_gets_a_fresh_read(self):
+        for state in ("queued", "failed"):
+            job = Future()
+            if state == "failed":
+                job.set_exception(RuntimeError("transient failure"))
+            receipt = {}
+            with patch.object(ensemble.roam, "render", return_value=self.image), patch.object(
+                    ensemble, "ocr", return_value=[]) as read:
+                self.assertEqual(ensemble._tab_labels(self.proc, 11, "Title", (None, job), receipt), [])
+                read.assert_called_once()
+                self.assertEqual(receipt["tab_scan"], state)
+
+    def test_stale_tab_coordinates_or_absence_are_not_actionable(self):
+        for labels in ([], [("file.txt", 15, 19)]):
+            first = self.image.copy()
+            self.image.putpixel((0, 1), (50, 80, 20))
+            with patch.object(ensemble.roam, "render", side_effect=[first, self.image]), patch.object(
+                    ensemble, "ocr", return_value=labels):
+                self.assertIsNone(ensemble._tab_labels(self.proc, 11, "Title", None, {}))
+            self.image = first
+
+    def test_blinking_caret_can_only_reuse_identical_frame(self):
+        a = self.image
+        b = a.copy()
+        b.putpixel((12, 30), (0, 0, 0))
+        seen = {}
+        receipt = {}
+        with patch.object(ensemble.roam, "render", side_effect=[a, b, a, b, a]), patch.object(
+                ensemble, "ocr", side_effect=[["first"], ["second"]]) as read:
+            def inspect():
+                return ensemble._tab_labels(self.proc, 11, "Title", None, receipt, recent=seen)
+
+            self.assertIsNone(inspect())
+            self.assertEqual(inspect(), ["first"])
+            self.assertEqual(inspect(), ["first"])
+        self.assertEqual(receipt["tab_scan"], "revalidated")
+        self.assertEqual(receipt["stale_frames"], 1)
+        self.assertEqual(read.call_count, 2)
+
+    def test_running_scan_timeout_never_queues_another_scan(self):
+        job = Future()
+        job.set_running_or_notify_cancel()
+        receipt = {}
+        with patch.object(ensemble, "ocr") as read, self.assertRaisesRegex(ValueError, "deadline"):
+            ensemble._tab_labels(self.proc, 11, "Title", (None, job), receipt, timeout=0)
+        self.assertEqual(receipt["tab_scan"], "timeout")
+        read.assert_not_called()
+
+    def test_same_key_keeps_initial_proof_and_new_reading(self):
+        log = dict(views={})
+        view = dict(key="same", verified_document=True, reading=[])
+        ensemble._store_view(log, "sample.txt", view)
+        ensemble._store_view(log, "sample.txt", dict(key="same", reading=["visible"]))
+        self.assertEqual(log["document_views"], {"sample.txt": "same"})
+        self.assertEqual(log["views"]["same"]["reading"], ["visible"])
 
 
 class EvidenceTests(unittest.TestCase):

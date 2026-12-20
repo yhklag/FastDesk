@@ -1364,7 +1364,26 @@ def view_key(pid, hwnd, data):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def screen(app, bridge, out, idx, cache):
+def _store_view(log, name, view):
+    if view.get("verified_document"):
+        log.setdefault("document_views", {})[name] = view["key"]
+    log["views"][view["key"]] = view
+
+
+def _document_observed(rows, source, choices):
+    """Only a complete, focused document and visible edit commands can replace initial OCR."""
+    panes = [r for r in rows if r["kind"] in ("Edit", "Document")]
+    if (len(panes) != 1 or panes[0]["kind"] != "Edit" or not docbuffer.value_field(rows, source)
+            or any(r["kind"] in ("ListItem", "TreeItem", "TabItem", "DataItem", "Custom") for r in rows)):
+        return False
+    visible = {(kind, label) for label, _, _, kind, _ in choices.values()}
+    if not any(k == "MenuItem" and label.casefold() in menuview.FILES for k, label in visible):
+        return False
+    controls = (docbuffer.button(rows), docbuffer.select_all(rows))
+    return all(b and b.get("invoke") and ("Button", b["name"].strip()) in visible for b in controls)
+
+
+def screen(app, bridge, out, idx, cache, verified_source=None):
     n, p, base = app
     h = target(p, base)
     notice = dismiss_notice(p, base, h, bridge)
@@ -1468,7 +1487,13 @@ def screen(app, bridge, out, idx, cache):
             ):
                 choices[str(len(choices))] = (label[:110], 0, 0, "command", cmd)
     strip = im if dialog and w * b < 1250000 else im.crop((0, 0, min(w, 1000), min(b, 34)))
-    if not audio_menu and (dialog or blocks or len(choices) < 15):
+    observed = bool(verified_source and not idx and not notice and not dialog and not headers
+                    and not blocks and Path(n).suffix.lower() in TEXT_EXTENSIONS and not gui.GetParent(h)
+                    and re.search(r"(?<![\w.])" + re.escape(n) + r"(?![\w.])", title, re.I)
+                    and (not re.search(r"[A-Za-z]:[\\/]|\\\\", title) or bound_copy(title, out / "delivery" / n))
+                    and _document_observed(rows, verified_source, choices) and not lattice(im)
+                    and present(p) == [base] and gui.GetWindowText(base) == title)
+    if not observed and not audio_menu and (dialog or blocks or len(choices) < 15):
         skey = hashlib.sha256(strip.tobytes()).digest()
         if skey not in cache:
             cache[skey] = ocr(strip)
@@ -1495,7 +1520,8 @@ def screen(app, bridge, out, idx, cache):
                         if len(label) > 1 and not re.search(r"(?i)^(ctrl|shift|alt)\+", label):
                             add(label, x+rect[0], y+rect[1], "ocr")
     cache["client", n] = (h, im)
-    rows_grid = read_grid(im, cache) if not dialog and Path(n).suffix.lower() not in RASTER | {".wav"} else []
+    rows_grid = (read_grid(im, cache) if not observed and not dialog
+                 and Path(n).suffix.lower() not in RASTER | {".wav"} else [])
     for line in rows_grid:
         add(line["index"] + " " + " ".join(line["values"])[:48], line["x"], line["y"], "row", line)
     if rows_grid and not gui.GetMenu(h):
@@ -1508,7 +1534,7 @@ def screen(app, bridge, out, idx, cache):
                 add(label, x, y, "ocr")
     reading = []
     if (
-        not dialog and not audio_menu
+        not observed and not dialog and not audio_menu
         and len(headers) < 5
         and not any(v.startswith("region") for v, x, y, k, z in choices.values())
     ):
@@ -1540,6 +1566,8 @@ def screen(app, bridge, out, idx, cache):
             for i, (s, x, y, k, _) in choices.items()
         },
     )
+    if observed:
+        data["verified_document"] = True
     if notice:
         data["dismissed_notice"] = notice
     if not dialog and Path(n).suffix.lower() == ".wav" and soundaction.single_clip(rows, out / "delivery" / n):
@@ -1556,7 +1584,7 @@ def screen(app, bridge, out, idx, cache):
     # A custom DirectWrite surface can return a completely blank client bitmap.
     # Offer a read-only preview for explicitly supplied small plain inputs only.
     src = out / "inputs" / n
-    if not dialog and idx == 0 and src.is_file() and src.stat().st_size <= 8192 and src.name == n:
+    if not observed and not dialog and idx == 0 and src.is_file() and src.stat().st_size <= 8192 and src.name == n:
         try:
             lines = src.read_text("utf-8-sig").splitlines()
             if (
@@ -3856,7 +3884,55 @@ def file_visible(rows, path):
     return bool(files) and files.issubset({path.name.casefold(), str(path).casefold()})
 
 
-def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry_import=False, home=None):
+def _tab_frame(p, h, caption):
+    frame = roam.render(p, h)
+    strip = frame.crop((0, 0, frame.width, min(130, frame.height)))
+    return (p.pid, h, caption, frame.size, strip.tobytes()), strip
+
+
+def _tab_labels(p, h, caption, pending, probe, *, timeout=4, recent=None):
+    labels = None
+    if pending:
+        key, job = pending
+        if not job.cancel():
+            try:
+                labels = job.result(timeout=timeout)
+            except TimeoutError as err:
+                probe["tab_scan"] = "timeout"
+                raise ValueError("Tab observation deadline") from err
+            except Exception:
+                probe["tab_scan"] = "failed"
+        else:
+            probe["tab_scan"] = "queued"
+    current, strip = _tab_frame(p, h, caption)
+    if labels is not None:
+        if current == key:
+            probe["tab_scan"] = "matched"
+            return labels
+        probe["tab_scan"] = "changed"
+    # A blinking caret can alternate two frames. Only reuse an exact prior observation in this bind.
+    if recent and current in recent:
+        probe["tab_scan"] = "revalidated"
+        return recent[current]
+    with lock:
+        labels = ocr(strip)
+    after, _ = _tab_frame(p, h, caption)
+    if after == current:
+        return labels
+    if recent and after in recent:
+        probe["tab_scan"] = "revalidated"
+        return recent[after]
+    if recent is not None:
+        recent.clear()
+        recent[current] = labels
+    # A stale negative read must not trigger an import either.
+    probe["tab_scan"] = "stale"
+    probe["stale_frames"] = probe.get("stale_frames", 0) + 1
+    return None
+
+
+def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry_import=False, home=None,
+                submit_scan=None):
     started = time.monotonic()
     limit = started + 4
     media = delivery is not None and delivery.suffix.lower() in RASTER | {".wav"}
@@ -3867,6 +3943,9 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
     if opened and receipt.get("method") == "audio menu":
         limit = started + 8
     expanded = set()
+    pending_scan = None
+    recent = {}
+    eligible_at = started + (0.22 if retry_import else 0.42)
     while time.monotonic() < limit:
         if p.poll() is not None:
             break
@@ -3875,8 +3954,14 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
         except gui.error:
             time.sleep(0.05)
             continue
+        if pending_scan and pending_scan[0][1] not in wins:
+            pending_scan[1].cancel()
+            pending_scan = None
         for h in wins:
             caption = gui.GetWindowText(h)
+            if pending_scan and pending_scan[0][1] == h and pending_scan[0][2] != caption:
+                pending_scan[1].cancel()
+                pending_scan = None
             if reason := trialedit.rejection(caption):
                 raise ValueError("Editor rejected file: " + reason)
             if gui.GetClassName(h) == "#32770" and h not in expanded and gui.IsWindowEnabled(h):
@@ -3895,32 +3980,45 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                     pass
             if (not attempted and not media and delivery and delivery.suffix.lower() in TEXT_EXTENSIONS
                     and n.casefold() not in caption.casefold() and min(gui.GetClientRect(h)[2:]) > 320
-                    and time.monotonic() - started > (0.22 if retry_import else 0.42) and gui.IsWindowEnabled(h)
+                    and (time.monotonic() > eligible_at or (submit_scan and not pending_scan))
+                    and gui.IsWindowEnabled(h)
                     and h == target(p, h) and not gui.GetParent(h) and gui.GetClassName(h) != "#32770"
                     and not re.search("(?i)license|agreement|注册|许可|试用|授权|购买|trial", caption)):
-                attempted = True
-                frame = roam.render(p, h)
-                with lock:
-                    labels = ocr(frame.crop((0, 0, frame.width, min(130, frame.height))))
-                tabs = [(x, y) for label, x, y in labels if label.casefold() == n.casefold()]
-                if len(tabs) == 1 and target(p, h) == h and gui.GetWindowText(h) == caption:
-                    point(p, h, *tabs[0])
-                    time.sleep(0.23)
-                    probe["tab_confirmed"] = bound_copy(gui.GetWindowText(h), delivery)
-                    if probe["tab_confirmed"]:
-                        return h
-                    continue
-                if not tabs and not re.search(r"(?i)^\*|modified|未保存", caption):
-                    with lock:
-                        rows = bridge.call(h)["rows"]
-                    if (not file_visible(rows, delivery) and gui.GetWindowText(h) == caption
-                            and not matching_editor(h, lines_for_edit(delivery)) and target(p, h) == h):
-                        # An empty editor ignored the launch argument. Try its own local file picker once.
-                        event = probe["import"] = {"learned": bool(retry_import)}
-                        opened = import_copy(p, h, rows, delivery, event, bridge)
-                        if opened:
-                            limit = time.monotonic() + 3
-                            break
+                if time.monotonic() <= eligible_at:
+                    # Only copied pixels leave this thread. Never send input before the normal wait.
+                    try:
+                        key, strip = _tab_frame(p, h, caption)
+                        pending_scan = key, submit_scan(ocr, strip)
+                    except (gui.error, ValueError, RuntimeError):
+                        probe["tab_scan"] = "unavailable"
+                        submit_scan = None
+                else:
+                    labels = _tab_labels(p, h, caption, pending_scan, probe,
+                                         timeout=max(0, limit - time.monotonic()), recent=recent)
+                    pending_scan = None
+                    if (labels is None or h not in roam.handles(p) or h != target(p, h) or gui.GetWindowText(h) != caption
+                            or gui.GetParent(h) or gui.GetClassName(h) == "#32770"):
+                        continue
+                    attempted = True
+                    tabs = [(x, y) for label, x, y in labels if label.casefold() == n.casefold()]
+                    if len(tabs) == 1 and target(p, h) == h and gui.GetWindowText(h) == caption:
+                        point(p, h, *tabs[0])
+                        time.sleep(0.23)
+                        probe["tab_confirmed"] = bound_copy(gui.GetWindowText(h), delivery)
+                        if probe["tab_confirmed"]:
+                            return h
+                        continue
+                    if not tabs and not re.search(r"(?i)^\*|modified|未保存", caption):
+                        with lock:
+                            rows = bridge.call(h)["rows"]
+                        if (not file_visible(rows, delivery) and gui.GetWindowText(h) == caption
+                                and not matching_editor(h, lines_for_edit(delivery)) and target(p, h) == h):
+                            # An empty editor ignored the launch argument. Try its own local file picker once.
+                            event = probe["import"] = {"learned": bool(retry_import)}
+                            opened = import_copy(p, h, rows, delivery, event, bridge)
+                            if opened:
+                                limit = time.monotonic() + 3
+                                break
             if re.search(
                 "入门指南|getting started|tip of the day|welcome|欢迎|首次启动|startup wizard", caption, re.I
             ):
@@ -4592,7 +4690,7 @@ def run(tmp, x, port):
                               for ext, stats in formats.items() if ext in RASTER)
                 if "context_edit" in pool[app].get("signals", []) or (context and not d["capability"].get("controls")):
                     d["try_context"] = "verified elsewhere" if context else "menu vocabulary"
-            log["views"][d["key"]] = d
+            _store_view(log, n, d)
         record()
 
     sizes = proof.geometry(out / "inputs", names)
@@ -4726,6 +4824,7 @@ def run(tmp, x, port):
                     for versions in memory.get("capabilities", {}).values() for formats in versions.values()
                     for ext, v in formats.items() if ext in TEXT_EXTENSIONS)
                 params = dict(delivery=work / n, probe=item, home=text_cache[n],
+                              submit_scan=ex.submit if parallel and n in texts else None,
                               retry_import=bool(transfer or evidence.get("file_drop")
                                                 or (evidence.get("binding") and not evidence.get("import_pending"))))
             try:
@@ -4920,7 +5019,7 @@ def run(tmp, x, port):
         reading.result()
         vis = {}
         # Start reading the first ready window while the slower process boots.
-        # UI and OCR stay on this thread. Only model calls run in workers.
+        # Initial tab OCR can run on copied pixels while the launch worker waits.
         from concurrent.futures import as_completed
 
         futures = {f: n for n, f in jobs.items()}
@@ -4934,7 +5033,15 @@ def run(tmp, x, port):
             log["ready_ms"] = seek.ms(start_at)
             try:
                 try:
-                    s = timed("observe", n, screen, a, bridge, out, 0, text_cache)
+                    supplied_rows = ()
+                    if n in texts and plan_text and plan_text.done() and not plan_text.exception():
+                        bound = next((item for item in reversed(log["attempts"])
+                                      if item["name"] == n and item.get("bound")), {})
+                        probe = bound.get("probe", {})
+                        if (bound.get("import", {}).get("path_verified") and probe.get("source_verified")
+                                and probe.get("trial") == "verified value" and plan_text.result().get(n, {}).get("keep")):
+                            supplied_rows = (texts[n],)
+                    s = timed("observe", n, screen, a, bridge, out, 0, text_cache, *supplied_rows)
                 except (gui.error, ValueError) as err:
                     if (
                         str(err) not in ("Changed window", "Unbound window", "No active editor")

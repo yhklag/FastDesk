@@ -114,6 +114,12 @@ def _resume_saved(app, bridge, event, on_disk):
     raise ValueError("Lost owner after save notice")
 
 
+def select_all(rows):
+    buttons = [r for r in rows if r["kind"] == "Button" and r.get("enabled") and r.get("invoke")
+               and re.fullmatch(r"(?i)(?:select all|全选)(?:\s*[\[(]ctrl\+a[\])])?", r["name"].strip())]
+    return buttons[0] if len(buttons) == 1 else None
+
+
 def _range_entry(app, bridge, view, field, body, event, active, unchanged):
     """Replace a confirmed full selection in an isolated, windowless multiline editor."""
     import ensemble as e
@@ -122,9 +128,8 @@ def _range_entry(app, bridge, view, field, body, event, active, unchanged):
             or field["kind"] != "Edit" or "\n" not in field["text"] or not body or not body[0].isprintable()
             or any(ord(c) > 0xffff or not (c.isprintable() or c in "\n\t") for c in body)):
         return False
-    buttons = [r for r in view["rows"] if r["kind"] == "Button" and r.get("enabled") and r.get("invoke")
-               and re.fullmatch(r"(?i)(?:select all|全选)(?:\s*[\[(]ctrl\+a[\])])?", r["name"].strip())]
-    if len(buttons) != 1 or not button(view["rows"]):
+    control = select_all(view["rows"])
+    if not control or not button(view["rows"]):
         return False
     _, proc, root = app
     roam.private_desktop()
@@ -144,7 +149,7 @@ def _range_entry(app, bridge, view, field, body, event, active, unchanged):
         guard()
         if bridge.call(root)["signature"] != view["signature"]:
             raise ValueError("Changed select control")
-        e.point(proc, root, *e.seek.center(root, buttons[0]))
+        e.point(proc, root, *e.seek.center(root, control))
         event["actions"].append("select all")
         guard()
         current = bridge.call(root)
