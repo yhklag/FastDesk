@@ -602,7 +602,11 @@ def main():
         sources(root)
     memo = ensemble.learn(read(a.learn_from)) if a.learn_from else {}
     if a.memory_file and any(memory.values()):
-        memo["capabilities"] = memory["capabilities"]
+        # A supplied trace may already be in the history. Prefer aggregate counts for matching keys.
+        caps = memo.setdefault("capabilities", {})
+        for app, versions in memory["capabilities"].items():
+            for version, extensions in versions.items():
+                caps.setdefault(app, {}).setdefault(version, {}).update(extensions)
         memo.setdefault("skills", []).extend(memory["skills"])
     result = trial(root, a.output.resolve(), a.task, a.seed, a.mode, excluded, memo, additional, a.goal, inputs)
     if a.memory_file and (a.output / "trace.json").is_file():

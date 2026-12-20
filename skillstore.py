@@ -27,11 +27,11 @@ def failure_cause(error):
     return next((k for k, rx in _CAUSES.items() if re.search(rx, str(error), re.I)), "other")
 
 
-TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
+TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_verified", "tree_checkpoint", "buffer_probe", "wide_pcm",
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
-              "lost_after_save", "shortcut_rejected", "value_ignored", "save_notice", "visual_menu",
+              "lost_after_save", "shortcut_rejected", "value_ignored", "save_notice", "visual_menu", "native_canvas",
               "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
@@ -84,6 +84,58 @@ def load(path):
     return dict(skills=data["skills"], capabilities=data["capabilities"])
 
 
+def final_steps(steps):
+    """Keep the final write and its preparation, never an earlier save or abandoned edit."""
+    start = end = 0
+    for i, event in enumerate(steps):
+        if event.get("editor") or event.get("reset_copy"):
+            start = i + int(bool(event.get("reset_copy")))
+        if event.get("written") and i >= start:
+            start, end = max(start, end), i + 1
+    return [e for e in steps[start:end] if e.get("written") or receipt(e) != ""]
+
+
+def _rejected(step):
+    return (any(step.get(k) for k in ("mismatch", "unchanged", "reset_copy", "error"))
+            or any(step.get(k) is False for k in ("verified", "pixels_verified", "samples_verified", "save_verified")))
+
+
+def receipt(step):
+    """Return a proven technique, an empty string for bad evidence, or None for unstructured edits."""
+    if _rejected(step):
+        return ""
+    if step.get("method") == "document_buffer":
+        ok = (step.get("source_verified") and step.get("buffer_verified") and step.get("verified")
+              and step.get("stable_reads") == 2 and step.get("written")
+              and (not step.get("dismissed_notice") or step.get("resumed_save")))
+        return "document_buffer" if ok else ""
+    if step.get("matched") == "pcm_raster":
+        image = step.get("raster", {})
+        if not isinstance(image, dict) or _rejected(image) or not image.get("pixels_verified"):
+            return ""
+        if not (step.get("samples_verified") and step.get("confirmed_audio") and step.get("raster_verified")
+                and step.get("save_verified") and step.get("written") and step.get("raster_digest")
+                and step["raster_digest"] == image.get("saved_digest")):
+            return ""
+    else:
+        image = step
+    if image.get("method") == "native_canvas":
+        ok = (image.get("source_verified") and image.get("written") and image.get("pixels_verified")
+              and image.get("predicted") and image["predicted"] == image.get("observed")
+              and image.get("save_verified") and image.get("stable_reads") == 2 and image.get("saved_digest"))
+        return "native_canvas" if ok else ""
+    return None
+
+
+def from_trace(trace):
+    """Build the same capability counts as file-backed learning without persisting a plan or labels."""
+    memory = dict(skills=[], capabilities={})
+    _record(memory, trace, {})
+    if not _valid(memory["skills"], memory["capabilities"]):
+        raise ValueError("Invalid FastDesk record")
+    return memory
+
+
 def _record(memory, trace, lesson):
     successful = set()
     failures = {(r["name"], r["editor"]): r["error"] for r in trace.get("runs", []) if r.get("editor") and r.get("error")}
@@ -125,7 +177,7 @@ def _record(memory, trace, lesson):
         final = trace.get("software", {}).get(name) == app
         events = trace.get("steps", {}).get(name, [])
         # A previous editor may have saved a wrong file before the switch.
-        start = max((i for i, e in enumerate(events) if e.get("editor")), default=0)
+        current = final_steps(events)
         begin = next((j for j, e in enumerate(events) if e.get("editor") == app), 0)
         for e in events[begin:]:
             if e.get("editor") and e["editor"] != app:
@@ -133,7 +185,12 @@ def _record(memory, trace, lesson):
             if e.get("format_rejected"):
                 _count(counts, "wrong_type")
                 break
-        written = final and any(e.get("written") and not e.get("reset_copy") for e in events[start:])
+        last = current[-1] if current else None
+        written = final and last is not None and receipt(last) != ""
+        if written and last.get("matched") == "pcm_raster":
+            image = last.get("raster", {})
+            written = (image.get("helper") == app and bool(attempt.get("carrier"))
+                       and image.get("window") == attempt["carrier"])
         check = trace.get("checks", {}).get(name, {}).get("ok")
         exhausted = final and trace.get("errors", {}).get(name) == "Step budget exhausted"
         # An intermediate result is a lead for the next attempt, not a successful write.
@@ -179,69 +236,80 @@ def _record(memory, trace, lesson):
                 if e.get("preview_verified") and not e.get("pixels_verified"):
                     _count(counts, "preview_blocked")
                     break
+        elif (final and last and check is True and name not in trace.get("errors", {})
+              and not _rejected(last) and last.get("method") == "document_buffer"
+              and last.get("source_verified") and last.get("buffer_verified")
+              and opened.get("method") == "observed menu" and opened.get("path_verified")
+              and "stable_reads" not in last and "verified" not in last and not last.get("dismissed_notice")):
+            # Older traces can prove import into the buffer without proving a stable save.
+            _count(counts, "picker_buffer")
+            counts["uncertain"] += 1
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
-            for event in events[start:]:
-                if (event.get("method") == "document_buffer" and event.get("written")
-                        and event.get("verified") and event.get("stable_reads") == 2):
-                    if event.get("resumed_save"):
-                        _count(counts, "save_notice")
-                    if event.get("menu_save"):
-                        _count(counts, "visual_menu")
-            if (opened.get("method") == "observed menu" and opened.get("path_verified")
-                    and any(e.get("method") == "document_buffer" and e.get("source_verified")
-                            and e.get("buffer_verified") and e.get("written") for e in events[start:])):
-                _count(counts, "picker_buffer")
+            technique = receipt(last)
+            if technique == "document_buffer":
+                if opened.get("method") == "observed menu" and opened.get("path_verified"):
+                    _count(counts, "picker_buffer")
+                if last.get("resumed_save"):
+                    _count(counts, "save_notice")
+                if last.get("menu_save"):
+                    _count(counts, "visual_menu")
+            if technique == "native_canvas":
+                _count(counts, technique)
             if any(e.get("raster", e).get("method") == "toolbar" and e.get("raster", e).get("pixels_verified")
-                   for e in events[start:]):
+                   for e in current):
                 _count(counts, "raster_toolbar")
-            if any(e.get("text_range") and e.get("buffer_verified") for e in events[start:]):
+            if any(e.get("text_range") and e.get("buffer_verified") for e in current):
                 _count(counts, "text_range")
             if any(e.get("method") == "canvas_preview" and e.get("history_verified") and e.get("pixels_verified")
-                   for e in events[start:]):
+                   for e in current):
                 _count(counts, "canvas_preview")
-            if any(e.get("matched") == "pcm_route" and e.get("samples_verified") for e in events[start:]):
+            if any(e.get("matched") == "pcm_route" and e.get("samples_verified") for e in current):
                 _count(counts, "audio_route")
             for method, proof in (("document_buffer", "buffer_verified"), ("canvas_panel", "pixels_verified"),
                                   ("clip render", "samples_verified")):
-                if any(e.get("method") == method and e.get(proof) and e.get("written") for e in events[start:]):
+                if any(e.get("method") == method and e.get(proof) and e.get("written") for e in current):
                     _count(counts, method.replace(" ", "_"))
             for method in ("inline_export", "native_submenu"):
                 if any(e.get("method") == method and e.get("preview_verified") and e.get("pixels_verified")
-                       and e.get("written") for e in events[start:]):
+                       and e.get("written") for e in current):
                     _count(counts, method)
             if any(e.get("matched") == "numeric_pcm" and e.get("samples_verified") and e.get("written")
-                   and e.get("arithmetic", {}).get("samples_verified") for e in events[start:]):
+                   and e.get("arithmetic", {}).get("samples_verified") for e in current):
                 _count(counts, "numeric_pcm")
             if any(e.get("method") == "canvas_context" and e.get("preview_verified") and e.get("pixels_verified")
-                   and e.get("export_verified") for e in events[start:]):
+                   and e.get("export_verified") for e in current):
                 _count(counts, "context_export")
             if {"menu", "axes_menu"}.intersection(attempt.get("signals", [])) and any(
                     (e.get("native_passes") and e.get("samples_verified")) or
-                    (e.get("preview_verified") and e.get("pixels_verified")) for e in events[start:]):
+                    (e.get("preview_verified") and e.get("pixels_verified")) for e in current):
                 _count(counts, "verified_menu")
             if "native_buffer" in attempt.get("signals", []) and attempt.get("probe", {}).get("control"):
                 _count(counts, "native_buffer")
             for method in ("plain_text", "layout_keys"):
-                if any(e.get("written") and e.get("verified") and e.get(method) for e in events[start:]):
+                if any(e.get("written") and e.get("verified") and e.get(method) for e in current):
                     _count(counts, method)
-            if any(e.get("verified") and e.get("separator") == "shift+enter" for e in events[start:]):
+            if any(e.get("verified") and e.get("separator") == "shift+enter" for e in current):
                 _count(counts, "soft_break")
-            if any(e.get("samples_verified") and e.get("confirmed_audio") for e in events[start:]):
-                _count(counts, "menu_undo")
+            if (ext == ".wav" and last.get("samples_verified") and last.get("confirmed_audio")
+                    and last.get("matched") != "pcm_raster"):
+                _count(counts, "samples_verified")
+                if (last.get("method") == "menu" and last.get("confirmed_audio")
+                        and [r.get("feedback") for r in last.get("routes", [])] == last["confirmed_audio"]):
+                    _count(counts, "menu_undo")
                 rate = attempt.get("clock", {}).get("after", {}).get("rate")
                 if rate in (44100, 48000, 96000) and any(
                     e.get("clock_restored", {}).get("before", {}).get("rate") == rate
-                    and e.get("samples_verified") and e.get("export_verified") for e in events[start:]
+                    and e.get("samples_verified") and e.get("export_verified") for e in current
                 ):
                     _count(counts, f"clock_{rate}")
-                if ext == ".wav" and attempt.get("promotion") and any(e.get("demotion") and e.get("samples_verified") for e in events[start:]):
+                if ext == ".wav" and attempt.get("promotion") and any(e.get("demotion") and e.get("samples_verified") for e in current):
                     _count(counts, "wide_pcm")
-            if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in events[start:]):
+            if any(e.get("checkpoint_pixels") and e.get("pixels_verified") for e in current):
                 _count(counts, "tree_checkpoint")
             if (any((e.get("menu_preview") or e.get("angle_trial")) and e.get("preview_verified")
-                    for e in events[start:])
-                    and any(e.get("pixels_verified") for e in events[start:])):
+                    for e in current)
+                    and any(e.get("pixels_verified") for e in current)):
                 _count(counts, "menu_preview")
             if attempt.get("probe", {}).get("trial") == "verified":
                 _count(counts, "buffer_probe")

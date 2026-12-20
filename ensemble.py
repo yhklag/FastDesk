@@ -5181,6 +5181,7 @@ def run(tmp, x, port):
                         state = snapshot[3]
                         if carrier:
                             item.update(carrier=path.name, representation="pcm_byte_planes")
+                            receipt["window"] = path.name
                         if canvascommand.offered(app, path, ops):
                             receipt.update(helper=key, before=state["key"], window=path.name)
                             canvascommand.edit(app, bridge, path, ops, receipt)
@@ -5411,6 +5412,8 @@ def run(tmp, x, port):
                 directory = Path(tempfile.mkdtemp(dir=tmp))
                 png = pcmroute.stage_raster(work / n, directory, ops[0])
                 route_raster(png, ["half"], receipt, carrier=n)
+                if receipt.get("pixels_verified") and "saved_digest" not in receipt:
+                    receipt["saved_digest"] = relay.digest(png)
                 event = dict(window=n, matched="pcm_raster", actions=receipt["actions"], raster=receipt)
                 try:
                     pcmroute.finish_raster(work / n, png, event, ops[0])
@@ -5683,9 +5686,20 @@ def run(tmp, x, port):
 def learn(trace):
     """Distill only independently accepted outcomes. Never replay target IDs or keystrokes."""
     evidence = {}
+    accepted = {}
+    structured = False
     for n, c in trace.get("checks", {}).items():
-        steps = trace.get("steps", {}).get(n, [])
-        if c.get("ok") is not True or n in trace["errors"] or not any(r.get("written") for r in steps):
+        steps = skillstore.final_steps(trace.get("steps", {}).get(n, []))
+        last = steps[-1] if steps else None
+        if c.get("ok") is not True or n in trace["errors"] or last is None:
+            continue
+        technique = skillstore.receipt(last)
+        if technique == "":
+            continue
+        accepted[n] = steps
+        if technique:
+            # These observations describe verification, not the user's intended transformation.
+            structured = True
             continue
         evidence[n] = dict(
             effect=trace["objectives"][n]["effect"],
@@ -5696,11 +5710,12 @@ def learn(trace):
                      prediction=r.get("predicted_audio") or r.get("predicted"),
                      confirmed=r.get("checkpoint_pixels") or r.get("confirmed_audio"))
                 for r in steps
-                if not any(r.get(k) for k in ("mismatch", "unchanged", "reset_copy", "error"))
             ],
         )
-    if not evidence:
+    if not accepted:
         return {}
+    if not evidence:
+        return skillstore.from_trace(trace)
     memo = discovery.decide(
         """这些编辑已经用独立检查验证。抽象成功经验供另一种媒介和陌生软件复用。每项仅提炼操作对象、范围、方向、边界、不变量和验证信号，描述从证据学到的选择或提交诀窍。抽象为集合、元素、区间、顺序、相对位置和约束。把原始内容换成集合和元素，跨行业也有意义。只描述证据里真实出现的范围、定位依据、选中反馈、局部编辑与核验关系。禁止复述具体行业、媒介、应用、材料、文件名、菜单、坐标、按键和数值。每项最多60字。返回JSON {"lessons":{"原输入文件名":"抽象经验"}}。""",
         evidence,
@@ -5711,7 +5726,8 @@ def learn(trace):
     review = {
         n: dict(effect=evidence[n]["effect"], lesson=lessons[n])
         for n in evidence
-        if isinstance(lessons.get(n), str) and any(r.get("verified") for r in trace["steps"][n])
+        if isinstance(lessons.get(n), str) and any(
+            r.get("verified") or r.get("pixels_verified") or r.get("samples_verified") for r in accepted[n])
     }
     if review:
         verdict = discovery.decide(
@@ -5729,11 +5745,12 @@ def learn(trace):
     for skill in skills:
         for n in evidence:
             if trace["software"][n] == skill["origin"] and any(
-                r.get("row_feedback") for r in trace["steps"][n]
+                r.get("row_feedback") for r in accepted[n]
             ):
                 skill["binding"] = "row"
-    memory = dict(skills=skills)
-    if len(evidence) == len(trace["steps"]):
+    memory = skillstore.from_trace(trace) if structured else {}
+    memory["skills"] = skills
+    if len(accepted) == len(trace["steps"]) and "plan" in trace:
         plan = trace["plan"]
         choices = {}
         for n, keys in plan.get("choices", {}).items():
@@ -5743,7 +5760,7 @@ def learn(trace):
         memory["hints"] = {}
         for n in evidence:
             hints = []
-            for r in trace["steps"][n]:
+            for r in accepted[n]:
                 if not r.get("after") or r["after"] == r["before"] or len(r["actions"]) != 1:
                     break
                 v = trace["views"][r["before"]]
