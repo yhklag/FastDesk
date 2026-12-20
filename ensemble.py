@@ -23,6 +23,8 @@ import docbuffer
 import trackview
 import trackbind
 import miximport
+import popupedit
+import pcmtools
 import waveview
 
 HISTORY = studio.HISTORY | {"gifcam", "gmic-qt", "graphicsgale", "imagine", "krita", "pencil2d", "vieas"}
@@ -88,6 +90,13 @@ SOUND_EDIT = r"(?i)(?:waveform|audio|sound|wave|sample|wav)[ -]+(?:file[ -]+)?(?
 TEXT_EDIT = r"(?i)(?:text|code|programming|source)[ -]+editor|notepad|syntax highlighting|scintilla|text-editing|plain-text"
 
 
+def numeric_editor(meta):
+    desc = meta.get("desc", "")
+    return (bool(re.search(r"(?i)\bhex(?:adecimal)? editor\b", desc))
+            and bool(re.search(r"(?i)\bbinary files?\b", desc))
+            and not re.search(r"(?i)\bdisk|firmware|devices?|memory editor|process editor|debugger", desc))
+
+
 def appropriate(name, meta):
     """Gate automated nominations by medium before starting a desktop process."""
     suffix = Path(name).suffix.casefold()
@@ -107,6 +116,8 @@ def appropriate(name, meta):
     if re.search(r"taskbar|wallpaper|registry|firmware|bootable|disk image|screenshot|screen capture|webcam|desktop capture|file manager|remote control|photo recovery", description):
         return False
     if suffix == ".wav":
+        if numeric_editor(meta) and "numeric_pcm" in meta.get("signals", []):
+            return True
         return bool(re.search(SOUND_EDIT, description)) and not re.search(
             r"tag editor|tagging|headset|audio interface|firmware|driver|remote|mixer control|subtitle", description
         )
@@ -191,6 +202,13 @@ def signal_probe(data):
     if b"save as" in sample and any(all(s in sample for s in pair) for pair in
                                      ((b"rotate left", b"rotate right"), (b"flip horizontal", b"flip vertical"))):
         tokens["axes_menu"] = (b"save as",)
+    if all(term in sample for term in (b"transform", b"multiply", b"signed word", b"hexadecimal", b"select all")):
+        tokens["numeric_pcm"] = (b"multiply",)
+    if all(term in sample for term in (b"canvas", b"layers", b"export", b"toolbox")):
+        tokens["layer_export"] = (b"layers",)
+    if (b"trackpopupmenu" in sample and b"more commands" in sample
+            and b"flip horizontal" in sample and b"flip vertical" in sample):
+        tokens["popup_geometry"] = (b"trackpopupmenu",)
     if all(term in sample for term in (b"flip/rotate", b"rotate by angle", b"save as")):
         tokens["transform_panel"] = (b"flip/rotate",)
     if all(term in sample for term in (b"import audio", b"export audio", b"swap channels", b"invert polarity")):
@@ -207,6 +225,13 @@ def buffer_signals(path, meta):
         return set()
     with zipfile.ZipFile(path) as z:
         member = discovery.zip_member(z, meta, 260 << 20)
+        # The launcher of a managed editor often contains no actual command text.
+        companion = member.with_suffix(".dll").as_posix()
+        if companion in z.namelist() and 0 < z.getinfo(companion).file_size <= 4 << 20:
+            managed = z.read(companion).lower().replace(b"\0", b"")
+            if (b"scintilla" in managed and b"ctrl+s" in managed and b"document" in managed
+                    and (b"writealltext" in managed or b"savefile" in managed)):
+                return {"multiline", "native_buffer", "save", "file_buffer", "managed_buffer"}
         with z.open(member.as_posix()) as f:
             data = f.read(4 << 20)
             sample = data.lower().replace(b"\0", b"").replace(b"&", b"")
@@ -342,12 +367,17 @@ def responsive_order(name, choices, pool, failures, learned):
     lessons = {key for versions in learned.get("capabilities", {}).values()
                for formats in versions.values() for ext, stats in formats.items() if ext in group
                for key in stats.get("evidence", {})}
-    recovery = lessons & {"missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render"}
+    recovery = lessons & {"missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
+                          "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only"}
     seen = seen or shared or prefer_export or abs(bias) >= 2 or bool(recovery)
     if group is RASTER:
         seen = seen or any(stats.get("evidence", {}).get("menu_preview")
                            for versions in learned.get("capabilities", {}).values()
                            for formats in versions.values() for ext, stats in formats.items() if ext in group)
+
+    def light_buffer(key):
+        return ("file_buffer" in pool[key].get("signals", []) and
+                0 < pool[key].get("bytes", 0) <= (1 << 20))
 
     def media_hint(key):
         hints = set(pool[key].get("signals", []))
@@ -355,6 +385,10 @@ def responsive_order(name, choices, pool, failures, learned):
         accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
         editor = re.search(r"(?i)\b(?:image|photo|raster|audio|sound|wave) editor\b", pool[key].get("desc", ""))
         menu = "menu" in hints and (signal in hints or bool(accessible) or bool(editor))
+        if group is RASTER and "popup_geometry" in hints:
+            return 6.5
+        if group is RASTER and "layer_export" in hints and "menu" in hints:
+            return 6.25
         if (group is RASTER and "transform_panel" in hints) or (fmt == ".wav" and "channel_edit" in hints):
             return 6
         if (group is RASTER and pair and "axes_menu" in hints) or (fmt == ".wav" and "track_io" in hints):
@@ -371,6 +405,10 @@ def responsive_order(name, choices, pool, failures, learned):
                     return 5
                 if "editable_mode" in hints:
                     return 4
+                if light_buffer(k) and "native_buffer" in hints:
+                    return 3.9
+                if "managed_buffer" in hints:
+                    return 3.75
                 if "geometry" in hints and not re.search(TEXT_EDIT, pool[k].get("desc", "")):
                     return -1
                 return (2 * ("multiline" in hints and "save" in hints) + ("native_buffer" in hints)
@@ -388,9 +426,18 @@ def responsive_order(name, choices, pool, failures, learned):
             return 8
         caps = learned.get("capabilities", {}).get(key, {}).get(str(pool[key].get("version")), {})
         previous = caps.get(fmt, {}).get("evidence", {})
-        if set(previous) & {"startup", "binding", "buffer_unsaved", "missing_picker"}:
+        if set(previous) & {"startup", "binding", "buffer_unsaved", "missing_picker", "menu_cycle", "path_only"}:
             return -2
         signals = pool[key].get("signals", [])
+        # A successful panel or writable document on a sibling format is a lead, not a pass.
+        if not previous and any(ext in group and ext != fmt and stats.get("written", 0) > stats.get("failed", 0)
+                                and {"native_submenu", "inline_export", "document_buffer", "native_buffer"}
+                                .intersection(stats.get("evidence", {})) for ext, stats in caps.items()):
+            return 7.95
+        if "inline_export" in recovery and "layer_export" in signals and group is RASTER:
+            return 7.9
+        if "document_buffer" in recovery and "managed_buffer" in signals and group is TEXT_EXTENSIONS:
+            return 7.45
         if group is RASTER and re.search(r"(?i)\b(?:bmp|png|tiff?|webp|gif|jpeg) (?:image )?(?:editor|viewer)", pool[key]["desc"]):
             if not re.search(r"(?i)\b" + re.escape(fmt[1:]) + r"\b", pool[key]["desc"]):
                 return -1
@@ -398,8 +445,12 @@ def responsive_order(name, choices, pool, failures, learned):
             return 7.5
         if group is TEXT_EXTENSIONS and "geometry" in signals and not re.search(TEXT_EDIT, pool[key].get("desc", "")):
             return -1
-        if group is not TEXT_EXTENSIONS and media_hint(key) == 6:
-            return 7.75
+        if group is TEXT_EXTENSIONS and light_buffer(key) and "native_buffer" in signals:
+            return 7.4
+        if group is TEXT_EXTENSIONS and "managed_buffer" in signals:
+            return 7.25
+        if group is not TEXT_EXTENSIONS and media_hint(key) >= 6:
+            return 7.75 + (media_hint(key) - 6) / 4
         if group is not TEXT_EXTENSIONS and media_hint(key) == 5:
             # A complete transform / save-as pair is stronger than a generic export label.
             return 7.5
@@ -447,12 +498,26 @@ def elect(pool, goal, names, learned=None):
             and verified_output(n, k, pool, learned or {})]
         for n in names
     }
+    # A complete set of independently usable local controls needs no remote nomination.
+    ready = {}
+    if "archive_mb" in data:
+        for n in names:
+            suffix = Path(n).suffix.lower()
+            for k, meta in pool.items():
+                marks = set(meta.get("signals", []))
+                strong = ((suffix in TEXT_EXTENSIONS and {"native_buffer", "save"} <= marks)
+                          or (suffix in RASTER and bool(marks & {"popup_geometry", "transform_panel", "layer_export"}))
+                          or (suffix == ".wav" and "channel_edit" in marks))
+                if strong and appropriate(n, meta):
+                    ready.setdefault(n, set()).add(k)
     if not pool:
         result = {}
     elif same:
         result = prior
     elif all(proven.values()) and len({k for keys_ in proven.values() for k in keys_}) >= len(names):
         result = {"choices": proven}
+    elif ready and all(ready.get(n) for n in names) and len(set.union(*ready.values())) >= len(names):
+        result = {}
     else:
         try:
             guidance = ""
@@ -745,7 +810,7 @@ def prepare(cache, pool, goals):
     hints = cache / "signals.json"
     if signals and not hints.exists() and not hints.is_symlink():
         with hints.open("x", encoding="utf8") as stream:
-            json.dump(dict(signals, schema=3), stream)
+            json.dump(dict(signals, schema=4), stream)
     return dict(available=len(pool), rounds=rounds, fetch=results,
                 wall=round(time.monotonic() - started, 3))
 
@@ -781,16 +846,17 @@ def choose(cache, goal, names, exclude, memory, additional=None):
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
             if (any(Path(n).suffix.lower() in RASTER | {".wav"} and appropriate(n, pool[k]) for n in names)
-                    or (any(Path(n).suffix.lower() == ".wav" for n in names) and appropriate("samples.png", pool[k]))):
+                    or (any(Path(n).suffix.lower() == ".wav" for n in names) and (appropriate("samples.png", pool[k]) or numeric_editor(pool[k])))):
                 try:
                     extra.update(resource_signals(package_path, pool[k]))
                     # Old digest caches predate paired capabilities. Refresh in memory only.
-                    if hints.get("schema") != 3 or not isinstance(labels, list):
+                    if hints.get("schema") != 4 or not isinstance(labels, list):
                         extra.update(screen_release(package_path, pool[k], probe=True))
                 except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
                     pass
             pool[k]["signals"] = [s for s in ("geometry", "save", "waveform", "multiline", "menu", "native_buffer", "export", "context_edit", "axes_menu", "track_io", "file_buffer",
-                                                    "transform_panel", "channel_edit", "editable_mode")
+                                                    "transform_panel", "channel_edit", "editable_mode", "layer_export",
+                                                    "popup_geometry", "managed_buffer", "numeric_pcm")
                                   if s in extra or isinstance(labels, list) and s in labels]
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             rejected[k] = str(e)[:96]
@@ -2828,6 +2894,12 @@ def act(app, s, request, bridge, log, out, cache, prior, work):
                 or gui.GetWindowText(h) != data["title"] or changed(work / n, prior)):
             raise ValueError("Lost incompatible save dialog")
         event["format_rejected"] = True
+    if request.get("matched") == "native_submenu":
+        ops = log["audit"]["images"][n]
+        if not popupedit.offered(data, ops) or changed(work / n, prior):
+            raise ValueError("Unbound menu canvas")
+        popupedit.edit(app, bridge, work / n, ops, event)
+        return None
     if request.get("matched") == "surface_choice":
         ops = log["audit"]["images"][n]
         previous = log["steps"][n][:-1]
@@ -3482,7 +3554,7 @@ def picture_bound(path, frame, ops=()):
 def import_offer(label, suffix):
     """Only local file pickers for the current medium, never a folder, URL or device."""
     medium = "audio|sound|wave|wav|音频|声音" if suffix == ".wav" else "image|picture|photo|bitmap|图像|图片|照片"
-    name = seek.label(label)
+    name = seek.label(re.sub(r"^[＋+➕]\s*", "", label.strip()))
     if suffix in TEXT_EXTENSIONS:
         return bool(re.fullmatch(r"open(?: (?:text|file|document|text file))?|打开(?:文本|文件|文档)?|"
                                  r"ouvrir|öffnen|abrir|apri", name))
@@ -3545,6 +3617,24 @@ def import_copy(p, h, rows, path, event, bridge=None):
         event["path_verified"] = True
         return True
     return False
+
+
+def imported_audio(rows, path):
+    """Use only after the owned file picker has confirmed the full path."""
+    labels = [r["name"].strip() for r in rows if r["kind"] == "Text" and r.get("enabled")]
+    tracks = [r["name"].strip() for r in rows if r["kind"] == "ListItem" and r.get("enabled")
+              and re.search(r"(?i)\.wav\b", r["name"])]
+    if tracks:
+        return len(tracks) == 1 and bool(re.fullmatch(
+            re.escape(path.name) + r"\s+\(" + re.escape(f"{path.stat().st_size / 1024:.1f}") + r" KB\)", tracks[0]))
+    info = proof.audio_info(path)
+    if not info or labels.count(path.stem) != 1 or info["channels"] != 2:
+        return False
+    rate = re.escape(format(info['rate'] / 1000, 'g'))
+    tags = [label for label in labels if re.match(r"(?i)wav\s*·", label)]
+    return len(tags) == 1 and bool(re.fullmatch(
+        rf"(?i)wav\s*·\s*{rate}\s*kHz\s*·\s*{info['bits']}-bit\s*·\s*(?:立体声|stereo)",
+        tags[0]))
 
 
 def file_visible(rows, path):
@@ -3650,6 +3740,13 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                     with lock:
                         rows = bridge.call(h)["rows"]
                     if media:
+                        evidence = dict(window_class=gui.GetClassName(h), controls=len(rows),
+                                        offers=sum(import_offer(r["name"], delivery.suffix.lower())
+                                                   for r in rows if r["kind"] in ("Button", "MenuItem")),
+                                        submitted=opened, enabled=bool(gui.IsWindowEnabled(h)))
+                        seen = probe.setdefault("surfaces", [])
+                        if len(seen) < 8 and (not seen or seen[-1] != evidence):
+                            seen.append(evidence)
                         if (opened and delivery.suffix.lower() == ".wav"
                                 and probe["import"].get("method") == "audio menu"):
                             if miximport.bound(p, h, rows, delivery, probe["import"], bridge):
@@ -3671,6 +3768,10 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                         if delivery.suffix.lower() == ".wav" and trackview.single_track(rows, delivery):
                             probe["single_track"] = True
                             return h
+                        if (opened and delivery.suffix.lower() == ".wav" and probe["import"].get("path_verified")
+                                and imported_audio(rows, delivery)):
+                            probe["metadata_verified"] = True
+                            return h
                         if file_visible(rows, delivery):
                             probe["file_entry"] = True
                             return h
@@ -3686,8 +3787,9 @@ def load_window(p, n, bridge, original=None, *, delivery=None, probe=None, retry
                     elif any(r["name"] in (n, Path(n).stem) for r in rows
                              if r["kind"] in ("Text", "Button", "ListItem", "TabItem")):
                         return h
-                except RuntimeError:
-                    pass
+                except RuntimeError as exc:
+                    category = "dialog" if attempted else "inspect"
+                    probe["import_error"] = f"{category}:{type(exc).__name__}"
         time.sleep(0.14)
     if p.poll() is not None:
         probe["exit_before_binding"] = p.returncode
@@ -4100,6 +4202,16 @@ def stalled(history):
     )
 
 
+def constrained_plan(names, audit):
+    """Continue a failed draft only when every input has a completed independent specification."""
+    targets = set(audit.get("keep", {})) | set(audit.get("images", {})) | set(audit.get("audio", {}))
+    if targets != set(names) or not targets:
+        raise ValueError("Incomplete independent objectives")
+    if any(not ops for kind in ("images", "audio") for ops in audit.get(kind, {}).values()):
+        raise ValueError("Missing verified effect")
+    return {n: dict(transfer=-1) for n in names}
+
+
 def reconcile_objectives(work, audit, supplied):
     corrections = {}
     for n, ids in audit["keep"].items():
@@ -4251,6 +4363,28 @@ def run(tmp, x, port):
         building = ex.submit(panels.build, tmp)
         reading = ex.submit(ocr, Image.new("RGB", (160, 30), "white"))
         pool, plan, selected = choose(cache, goal, names, x["exclude"], memory, x.get("additional"))
+        # Numeric editors may receive a sealed copy of a supported sample payload only.
+        for n, spec in sizes.items():
+            if spec.get("kind") != "audio":
+                continue
+            tools = [k for k in plan["choices"].get(n, []) if numeric_editor(pool[k])]
+            if not tools:
+                continue
+            ops = rules.result().get("audio", {}).get(n, []) if rules and not rules.exception() else []
+            eligible = (spec.get("bits") == 16 and sorted(ops) in (["invert"], ["invert", "reverse"])
+                        and ("reverse" not in ops or any("geometry" in a.get("signals", []) for a in pool.values())))
+            choices = plan["choices"][n]
+            if not eligible:
+                choices[:] = [k for k in choices if k not in tools]
+            elif not any(verified_output(n, k, pool, memory) or "channel_edit" in pool[k].get("signals", [])
+                         for k in choices if k not in tools):
+                choices[:] = tools + [k for k in choices if k not in tools]
+            used = {k for name, k in selected.items() if name != n}
+            selected.pop(n, None)
+            for k in choices:
+                if k not in used:
+                    selected[n] = k
+                    break
         log.update(plan=plan, software=selected, versions={k: pool[k]["version"] for k in selected.values()})
         (out / "plan.json").write_text(json.dumps(log, ensure_ascii=False), "utf8")
 
@@ -4290,8 +4424,25 @@ def run(tmp, x, port):
                     raise ValueError("Stale project audio")
                 item["clock"] = soundaction.retag_rate(work / n, project_rates[n, k])
                 working_digest[n] = hashlib.sha256((work / n).read_bytes()).digest()
-            p, ms = start(cache, directory, work, pool[k], k, n)
             bridge_tool = panels.Bridge(building.result())
+            text_cache.pop(("pcm", n), None)
+            if fmt == ".wav" and numeric_editor(pool[k]):
+                route = rules.result().get("audio", {}).get(n, [])
+                if ("numeric_pcm" not in item["signals"] or sorted(route) not in (["invert"], ["invert", "reverse"])
+                        or changed(work / n, prior[n])):
+                    raise ValueError("Unsupported numeric audio route")
+                payload = pcmtools.stage(work / n, directory / "pcm")
+                p, ms = start(cache, directory, payload.parent, pool[k], k, payload.name)
+                try:
+                    h = pcmtools.bind(p, bridge_tool, payload, item)
+                    text_cache["pcm", n] = payload
+                    return n, p, h
+                except Exception:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=3)
+                    raise
+            p, ms = start(cache, directory, work, pool[k], k, n)
             params = {}
             if fmt in RASTER | {".wav"} or n in texts:
                 evidence = stats.get("evidence", {})
@@ -4520,6 +4671,11 @@ def run(tmp, x, port):
         if plan_text and set(texts) | set(sizes) == set(names) and not plan_text.exception():
             log["objectives"] = plan_text.result()
             log["overlapped_reason"] = parallel
+        elif (plan_text and rules and isinstance(plan_text.exception(), (RuntimeError, TimeoutError, ValueError))
+              and set(supplied) | set(sizes) == set(names) and not rules.exception()):
+            log["draft_failure"] = type(plan_text.exception()).__name__
+            log["objectives"] = constrained_plan(names, rules.result())
+            log["plan_recovery"] = "independent constraints"
         else:
             if plan_text and plan_text.exception():
                 log["draft_failure"] = type(plan_text.exception()).__name__
@@ -4630,6 +4786,10 @@ def run(tmp, x, port):
                                                            ("expected", path.name): ops})[3]
                     if "context_edit" in pool[key].get("signals", []):
                         state["try_context"] = "menu vocabulary"
+                    if popupedit.offered(state, ops):
+                        receipt.update(helper=key, before=state["key"])
+                        popupedit.edit(app, bridge, path, ops, receipt)
+                        return
                     if not surfacechoice.propose(state, ops, []):
                         raise ValueError("No matching native raster controls")
                     receipt.update(helper=key, before=state["key"])
@@ -4709,6 +4869,8 @@ def run(tmp, x, port):
                     current = dict(state, branch_feedback=detour)
                     return ex.submit(timed, "model", n, predict, n, current, objective, history)
             if objective.get("expected_audio"):
+                if ("pcm", n) in text_cache:
+                    return ex.submit(dict, matched="numeric_pcm", expect="Verify signed sample arithmetic and frame order")
                 if state.get("clip_track"):
                     return ex.submit(dict, matched="clip_track", expect="Verify clip metadata, edit and sample readback")
                 if state.get("bound_mix"):
@@ -4750,6 +4912,8 @@ def run(tmp, x, port):
             if n in texts:
                 return ex.submit(dict, keep=objective.get("keep"))
             if n in pictures:
+                if not history and popupedit.offered(state, objective.get("expected_pixels", [])):
+                    return ex.submit(dict, matched="native_submenu", expect="Verify popup branch and canvas orientation")
                 if surfacechoice.propose(state, objective.get("expected_pixels", []), history):
                     return ex.submit(dict, matched="surface_choice", expect="Verify active canvas and exported pixels")
                 resume = format_prompt(n, state, history)
@@ -4841,7 +5005,23 @@ def run(tmp, x, port):
                         )
                         save(n, None)
                         continue
-                    if req.get("matched") == "pcm_route":
+                    if req.get("matched") == "numeric_pcm":
+                        ops = log["audit"]["audio"][n]
+                        event = dict(window=n, before=states[n][3]["key"], matched="numeric_pcm",
+                                     predicted_audio=ops, actions=[], arithmetic=dict(actions=[]))
+                        log["steps"][n].append(event)
+                        if sorted(ops) not in (["invert"], ["invert", "reverse"]) or changed(work / n, prior[n]):
+                            raise ValueError("Unexpected PCM objective")
+                        timed("numeric edit", n, pcmtools.edit, apps[n], bridge, work / n,
+                              text_cache["pcm", n], ["invert"], event["arithmetic"])
+                        event["actions"].extend(event["arithmetic"]["actions"])
+                        if "reverse" in ops:
+                            timed("frame edit", n, pcmroute.reverse_planes, work / n, route_raster, event)
+                        if not proof.audio_matches(out / "inputs" / n, work / n, ops):
+                            raise ValueError("Unverified numeric PCM edit")
+                        event.update(confirmed_audio=ops, export_verified=True)
+                        nxt = None
+                    elif req.get("matched") == "pcm_route":
                         nxt = timed("input", n, route_audio, n, req["route"], req.get("native", False))
                     else:
                         nxt = timed(
@@ -4905,6 +5085,10 @@ def run(tmp, x, port):
                         log.setdefault("budgets", []).append(dict(name=n, turn=turn, editor=selected[n],
                                                                  reason="repeated ineffective input"))
                         raise ValueError("Repeated ineffective input")
+                    if nxt and retryhint.menu_cycle(hist, log["views"]):
+                        log.setdefault("budgets", []).append(dict(name=n, turn=turn, editor=selected[n],
+                                                                 reason="unchanged canvas after two menu returns"))
+                        raise ValueError("Repeated menu path to unchanged canvas")
                     if nxt and stalled(hist):
                         raise ValueError("Repeated transition")
                     if nxt and len(hist) >= 4 and len({i.get("after") for i in hist[-4:]}) == 1:

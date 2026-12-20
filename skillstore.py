@@ -30,7 +30,8 @@ def failure_cause(error):
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_checkpoint", "buffer_probe", "wide_pcm",
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
-              "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render"}
+              "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
+              "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only"}
 
 
 def _count(counts, key):
@@ -101,6 +102,8 @@ def _record(memory, trace, lesson):
                     _count(counts, "missing_picker")
                 if cause == "binding" and attempt.get("import", {}).get("path_verified"):
                     _count(counts, "import_pending")
+                    if attempt.get("surfaces"):
+                        _count(counts, "path_only")
                 if cause in ("binding", "startup") and attempt.get("signals"):
                     signals = attempt["signals"]
                     _count(counts, "missed_menu" if "menu" in signals else "missed_surface")
@@ -127,6 +130,8 @@ def _record(memory, trace, lesson):
             counts["failed"] += 1
             reason = failures.get((name, app), "step budget" if exhausted else "readback")
             _count(counts, failure_cause(reason))
+            if "Repeated menu path" in reason:
+                _count(counts, "menu_cycle")
             for e in events[begin:]:
                 if e.get("editor") and e["editor"] != app:
                     break
@@ -142,6 +147,13 @@ def _record(memory, trace, lesson):
                                   ("clip render", "samples_verified")):
                 if any(e.get("method") == method and e.get(proof) and e.get("written") for e in events[start:]):
                     _count(counts, method.replace(" ", "_"))
+            for method in ("inline_export", "native_submenu"):
+                if any(e.get("method") == method and e.get("preview_verified") and e.get("pixels_verified")
+                       and e.get("written") for e in events[start:]):
+                    _count(counts, method)
+            if any(e.get("matched") == "numeric_pcm" and e.get("samples_verified") and e.get("written")
+                   and e.get("arithmetic", {}).get("samples_verified") for e in events[start:]):
+                _count(counts, "numeric_pcm")
             if any(e.get("method") == "canvas_context" and e.get("preview_verified") and e.get("pixels_verified")
                    and e.get("export_verified") for e in events[start:]):
                 _count(counts, "context_export")

@@ -150,8 +150,8 @@ def decide(prompt, data, fallbacks):
     """Recover an incomplete or missing decision. Never retry a desktop action here."""
     try:
         return planner.cloud_intent("deepseek", prompt, json.dumps(data, ensure_ascii=False))
-    except RuntimeError as exc:
-        failed_plan = (str(exc) == "deepseek request failed or returned invalid JSON"
+    except (RuntimeError, TimeoutError) as exc:
+        failed_plan = ((str(exc) == "deepseek request failed or returned invalid JSON" or isinstance(exc, TimeoutError))
                        and isinstance(data, dict) and isinstance(data.get("inputs"), dict)
                        and '"work"' in prompt)
         if str(exc) == "deepseek incomplete response" or failed_plan:
@@ -162,8 +162,13 @@ def decide(prompt, data, fallbacks):
             )
             try:
                 return planner.cloud_intent("deepseek", concise, json.dumps(data, ensure_ascii=False))
-            except RuntimeError as retry:
+            except (RuntimeError, TimeoutError) as retry:
                 if not failed_plan or str(retry) != str(exc):
+                    raise
+                # A complete structured input has a separate constraint evaluator. Let its
+                # caller decide if that result is sufficient instead of starting a cold model.
+                if data["inputs"] and all(isinstance(v, dict) and ("source_rows" in v or "dimensions" in v)
+                                          for v in data["inputs"].values()):
                     raise
         if not re.fullmatch(r"deepseek (request failed or returned invalid JSON|HTTP 5\d\d)", str(exc)):
             raise

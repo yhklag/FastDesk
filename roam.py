@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -61,6 +62,17 @@ def launch(cache, root, info, source, *, extract=None):
         LANG="en_US.UTF-8",
         QT_OPENGL="software",
     )
+    if info.get("native_surface") and source.suffix.lower() == ".wav":
+        for program in ("ffprobe.exe", "ffmpeg.exe"):
+            found = shutil.which(program)
+            if not found:
+                continue
+            folder = Path(found).parent
+            if (folder.is_absolute() and not str(folder).startswith("\\\\") and folder.resolve() == folder
+                    and folder != Path.cwd() and all((folder / f).is_file() and not (folder / f).is_symlink()
+                                                     for f in ("ffprobe.exe", "ffmpeg.exe"))):
+                env["PATH"] += os.pathsep + str(folder)
+                break
     if info.get("canvas"):
         env["PYTHONDONTWRITEBYTECODE"]="1"
         env["PYTHONPYCACHEPREFIX"]=str(home / "pycache")

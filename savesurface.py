@@ -157,12 +157,12 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
     title = gui.GetWindowText(h)
     explicit = re.fullmatch(r"(?i)(?:(?:quick )?export|快速导出|导出)\s+\.?"+re.escape(path.suffix[1:]), title)
     if gui.GetClassName(h) != "#32770" or not (explicit or re.fullmatch(
-            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|另存为|保存(?:图像)?|导出|別形式で保存|名前を付けて保存)", title)):
+            r"(?i)(?:[\w .-]+ )?(?:save(?: as| image)?|export(?: image)?|exportar imagem|另存为|保存(?:图像)?|导出|別形式で保存|名前を付けて保存)", title)):
         raise ValueError("Unexpected image file picker")
     controls = roam.children(h)
     field = roam.file_edit(h, controls)
     buttons = [b for b, kind, num, _ in controls if kind == "Button" and num == 1 and gui.IsWindowEnabled(b)
-               and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出")]
+               and seek.label(gui.GetWindowText(b)) in ("save", "保存", "export", "导出", "salvar", "exportar")]
     if not field or len(buttons) != 1 or not gui.IsChild(h, field) or roam.pid(field) != proc.pid:
         raise ValueError("Ambiguous image destination")
     if explicit or picker is not None:
@@ -186,7 +186,12 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
         for _ in range(55):
             time.sleep(.08)
             if not gui.IsWindowVisible(h) and not gui.IsWindowEnabled(root):
-                current = e.target(proc, root)
+                try:
+                    current = e.target(proc, root)
+                except ValueError as exc:
+                    if str(exc) != "No active editor":
+                        raise
+                    continue
                 if current not in (root, h, followup) and gui.IsWindowEnabled(current):
                     confirm_format(current)
                     event["resumed_after_format"] = True

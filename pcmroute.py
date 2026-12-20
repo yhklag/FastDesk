@@ -76,11 +76,14 @@ def raster_pass(path, perform, receipt):
     original = _digest(path)
     info = proof.audio_info(path)
     if (not info or info["channels"] != 1 or info["bits"] != 16
-            or not 2 <= info["frames"] <= 2_000_000 or info["frames"] % 2):
-        raise ValueError("Expected interleaved pairs in a mono PCM view")
+            or not 2 <= info["frames"] <= 2_000_000):
+        raise ValueError("Expected a mono PCM view")
     count = info["frames"]
     width = max(2, math.isqrt(count * 5 // 3) // 2 * 2)
+    width += count % 2
     height = (count + width - 1) // width
+    # A symmetric border keeps every frame in the payload, including odd-length planes.
+    height += (width * height - count) % 2
     pad = (width * height - count) // 2
     with wave.open(str(path), "rb") as w:
         params, raw = w.getparams(), w.readframes(count)
@@ -111,6 +114,42 @@ def raster_pass(path, perform, receipt):
             raise ValueError("Unconfirmed PCM permutation")
         os.replace(staged, path)
         receipt.update(pixel_count=count, raster_verified=True, padding=pad, raster_digest=_digest(dst).hex())
+
+
+def reverse_planes(path, perform, event):
+    """Present each PCM channel separately so reversing time never exchanges channels."""
+    import numpy as np
+
+    original = _digest(path)
+    info = proof.audio_info(path)
+    if (not info or info["bits"] != 16 or info["channels"] not in (1, 2)
+            or not 2 <= info["frames"] <= 2_000_000):
+        raise ValueError("Unsupported channel layout")
+    with wave.open(str(path), "rb") as src:
+        params = src.getparams()
+        payload = src.readframes(info["frames"])
+    samples = np.frombuffer(payload, dtype="<i2").reshape(info["frames"], info["channels"])
+    result = np.empty_like(samples)
+    event["planes"] = []
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as directory:
+        plane = Path(directory) / "channel.wav"
+        for index in range(info["channels"]):
+            with wave.open(str(plane), "wb") as dest:
+                dest.setparams((1, 2, params.framerate, 0, "NONE", ""))
+                dest.writeframes(samples[:, index].tobytes())
+            receipt = dict(actions=[], channel=index + 1)
+            event["planes"].append(receipt)
+            raster_pass(plane, perform, receipt)
+            event["actions"].extend(receipt["actions"])
+            with wave.open(str(plane), "rb") as stream:
+                result[:, index] = np.frombuffer(stream.readframes(info["frames"]), dtype="<i2")
+        rendered = Path(directory) / "result.wav"
+        with wave.open(str(rendered), "wb") as dest:
+            dest.setparams(params)
+            dest.writeframes(result.tobytes())
+        if _digest(path) != original or not proof.audio_matches(path, rendered, ["reverse"]):
+            raise ValueError("Unverified channel permutation")
+        os.replace(rendered, path)
 
 
 def execute(path, ops, route, perform, event):

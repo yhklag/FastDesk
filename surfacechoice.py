@@ -14,11 +14,11 @@ import studio
 
 
 _EFFECTS = {
-    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|rotate right 90(?:°| degrees)|向右旋转\s*90°?|右へ90度回転",
-    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|rotate left 90(?:°| degrees)|向左旋转\s*90°?|左へ90度回転",
-    "half": r"rotate (?:image )?(?:by )?180(?:°| degrees)|旋转\s*180°?|180度回転",
-    "flip": r"(?:flip|mirror) vertical(?:ly)?|上下翻转|垂直翻转|上下反転",
-    "mirror": r"(?:flip|mirror) horizontal(?:ly)?|左右翻转|水平翻转|左右反転",
+    "cw": r"rotate (?:image )?(?:by )?\+?90°(?: cw| clockwise)?|rotate right 90(?:°| degrees)|向右旋转\s*90°?|右へ90度回転|girar 90° horário",
+    "ccw": r"rotate (?:image )?(?:by )?(?:-90°|90° (?:ccw|counterclockwise))|rotate left 90(?:°| degrees)|向左旋转\s*90°?|左へ90度回転|girar 90° anti-horário",
+    "half": r"rotate (?:image )?(?:by )?180(?:°| degrees)|旋转\s*180°?|180度回転|girar 180°",
+    "flip": r"(?:flip|mirror) vertical(?:ly)?|上下翻转|垂直翻转|上下反転|espelhar vertical",
+    "mirror": r"(?:flip|mirror) horizontal(?:ly)?|左右翻转|水平翻转|左右反転|espelhar horizontal",
 }
 _SAVE = r"save (?:image|picture)(?: \(as\)| as)?(?:\.{3}|…)?|保存图像"
 _AS = r"(?:save(?: image)? as|另存为|別形式で保存|名前を付けて保存)(?:\.{3}|…)?"
@@ -226,6 +226,139 @@ def _native_edit(app, bridge, source, path, ops, event, digest):
     raise ValueError("Unresolved native canvas orientation")
 
 
+_IMAGE = r"image|imagem|imagen|图像|画像"
+_EXPORT = r"(?:export|exportar|导出)(?:\.{3}|…)?"
+
+
+def _unique(rows, kind, pattern):
+    hits = [r for r in rows if r["kind"] == kind and r.get("enabled")
+            and re.fullmatch(pattern, r["name"].strip(), re.I)]
+    if len(hits) == 1:
+        return hits[0]
+
+
+def _has_export(items):
+    rows = [dict(kind=m[1], name=m[2], enabled=True) for s in items
+            if (m := re.fullmatch(r"(MenuItem|Button) (.+) @\d+,\d+", s))]
+    return bool(_unique(rows, "MenuItem", _IMAGE) and _unique(rows, "Button", _EXPORT))
+
+
+def _inline_step(rows, before, ops, observed):
+    """Resolve unique operations exposed by expanding the image menu in place."""
+    controls = {}
+    for op, pattern in _EFFECTS.items():
+        matches = [r for r in rows if r["kind"] == "MenuItem" and r.get("enabled")
+                   and r["name"] not in before and re.fullmatch(pattern, r["name"].strip(), re.I)]
+        if len(matches) == 1:
+            controls[op] = matches[0]
+    step = _orientation({op: r["name"] for op, r in controls.items()}, ops, observed)
+    if not step:
+        raise ValueError("No verified inline image command")
+    return controls[step["expect"]], step["probe"], step["final"]
+
+
+def _export_choice(rows, size):
+    """An enabled PNG choice, exact canvas size and an explicit local export."""
+    png = _unique(rows, "CheckBox", "PNG")
+    button = _unique(rows, "Button", _EXPORT)
+    shape = [r["name"] for r in rows if r["kind"] == "Text"
+             and re.fullmatch(r"\d+\s*[×x]\s*\d+\s*px", r["name"])]
+    if (not png or png.get("toggleState") != "On" or not button or len(shape) != 1
+            or tuple(map(int, re.findall(r"\d+", shape[0]))) != size
+            or not _unique(rows, "Button", r"cancel|cancelar|取消")
+            or any(r["kind"] == "CheckBox" and r.get("toggleState") == "On"
+                   and re.fullmatch(r"(?i)jpe?g|bmp|gif|webp|tiff?|psd|tga|heic|avif", r["name"])
+                   for r in rows)):
+        raise ValueError("Unconfirmed PNG export settings")
+    return button
+
+
+def _inline_edit(app, bridge, source, path, ops, event, digest):
+    import ensemble as e
+
+    name, proc, root = app
+
+    def bound(w):
+        relay.active(proc, w)
+        title = gui.GetWindowText(root)
+        if (e.target(proc, root) != w or not gui.IsWindowEnabled(w)
+                or (w != root and (gui.GetWindow(w, 4) != root or gui.IsWindowEnabled(root)))
+                or not re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", title, re.I)
+                or (re.search(r"[\\/]", title) and not e.bound_copy(title, path))
+                or source.samefile(path) or any(f.resolve() != f or f.stat().st_nlink != 1
+                                               or relay.digest(f) != digest for f in (source, path))):
+            raise ValueError("Changed image export binding")
+
+    def tap(w, row):
+        if not row:
+            raise ValueError("Missing image export control")
+        bound(w)
+        e.point(proc, w, *e.seek.center(w, row))
+        event["actions"].append(row["name"])
+        time.sleep(.12)
+
+    def popup(previous):
+        for _ in range(42):
+            time.sleep(.06)
+            wins = e.present(proc)
+            if len(wins) == 1 and wins[0] not in (root, previous):
+                bound(wins[0])
+                return wins[0]
+        raise ValueError("Missing image export dialog")
+
+    observed = []
+    for _ in range(7):
+        rows = bridge.call(root)["rows"]
+        menu = _unique(rows, "MenuItem", _IMAGE)
+        if not menu or not _unique(rows, "Button", _EXPORT):
+            if not observed:
+                return False
+            raise ValueError("Lost image menu")
+        bound(root)
+        if not observed:
+            if not e.picture_bound(source, roam.render(proc, root)):
+                raise ValueError("Unconfirmed image preview")
+            event.update(method="inline_export", preview_ops=[])
+        tap(root, menu)
+        before = {r["name"] for r in rows if r["kind"] == "MenuItem"}
+        row, predicted, final = _inline_step(bridge.call(root)["rows"], before, ops, observed)
+        forecast = dict(before=observed, expected=predicted, confirmed=False)
+        event.setdefault("forecasts", []).append(forecast)
+        tap(root, row)
+        for _ in range(6):
+            bound(root)
+            if e.picture_bound(source, roam.render(proc, root), predicted):
+                break
+            time.sleep(.07)
+        else:
+            raise ValueError("Changed canvas does not match predicted transform")
+        forecast["confirmed"] = True
+        event["preview_ops"] = observed = predicted
+        if final:
+            break
+    else:
+        raise ValueError("Unresolved inline image orientation")
+    event["preview_verified"] = True
+    tap(root, _unique(bridge.call(root)["rows"], "Button", _EXPORT))
+    modal = popup(root)
+    if gui.GetClassName(modal) != "#32770":
+        if not re.fullmatch(_EXPORT, gui.GetWindowText(modal), re.I):
+            raise ValueError("Unknown image export dialog")
+        with e.Image.open(source) as original:
+            size = original.size
+        if sum(op in ("cw", "ccw") for op in ops) % 2:
+            size = size[::-1]
+        rows = bridge.call(modal)["rows"]
+        if not e.picture_bound(source, roam.render(proc, modal), ops):
+            raise ValueError("Unexpected export preview")
+        tap(modal, _export_choice(rows, size))
+        event["export_preview"] = True
+        modal = popup(modal)
+    savesurface.export(app, bridge, path, ops, event, None, picker=modal)
+    event["pixels_verified"] = True
+    return True
+
+
 def propose(state, ops, history):
     refresh = (len(history) == 1 and history[0].get("actions") == [] and history[0].get("after")
                and history[0].get("before") != history[0]["after"])
@@ -234,6 +367,8 @@ def propose(state, ops, history):
     if (state.get("view") == "editor" and len(state.get("windows", [])) == 1
             and state.get("capability", {}).get("visible") in (None, "source") and not state.get("project")):
         labels = [s[8:] for s in state.get("items", {}).values() if s.startswith("command ")]
+        if state.get("capability", {}).get("visible") == "source" and _has_export(state.get("items", {}).values()):
+            return True
         if _native_step(labels, ops, []) or ("gray" not in ops and _panel_entry(labels)):
             return True
     return palette(state) or inspector(state) or bool(
@@ -379,6 +514,8 @@ def edit(app, bridge, path, ops, event):
     aux = [w for w in e.present(proc) if w != root]
     if not aux and path.suffix.lower() == ".png":
         if _native_edit(app, bridge, source, path, ops, event, original):
+            return
+        if "gray" not in ops and _inline_edit(app, bridge, source, path, ops, event, original):
             return
         return _context_edit(app, bridge, source, path, ops, event, None, original)
     if len(aux) == 1 and re.search(_INFO, gui.GetWindowText(aux[0])) and path.suffix.lower() == ".png":

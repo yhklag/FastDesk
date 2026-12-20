@@ -24,6 +24,36 @@ def appearance(image):
     return image.convert("L").resize((12, 8)).tobytes().hex()
 
 
+def menu_cycle(history, views):
+    """Two identical returns to an unchanged editor, allowing fresh popup handles and OCR."""
+    if len(history) < 4:
+        return False
+    steps = history[-4:]
+    if any(len(e.get("actions", [])) != 1 or any(e.get(f) for f in (
+            "editor", "written", "preview_verified", "confirmed_audio", "checkpoint_pixels",
+            "rebound", "recovery", "commit", "partial")) for e in steps):
+        return False
+    if any(a.get("after") != b.get("before") for a, b in zip(steps, steps[1:])):
+        return False
+    if any(steps[i]["actions"] != steps[i + 2]["actions"] for i in range(2)):
+        return False
+    frames = [views.get(e.get("before"), {}) for e in steps] + [views.get(steps[-1].get("after"), {})]
+    editors, menus = frames[::2], frames[1::2]
+    if not all(x.get("view") == "editor" and x.get("capability", {}).get("visible") == "source"
+               and re.fullmatch("[0-9a-f]{192}", x.get("appearance", "")) for x in editors):
+        return False
+    first = editors[0]
+    for x in editors[1:]:
+        if any(first.get(k) != x.get(k) for k in ("size", "title")):
+            return False
+        a, b = bytes.fromhex(first["appearance"]), bytes.fromhex(x["appearance"])
+        if sum(abs(u - v) for u, v in zip(a, b)) > 3 * len(a):
+            return False
+    rows = [sorted(v for v in _options(x).values() if v[0] == "MenuItem") for x in menus]
+    return (all(x.get("view") == "popup" for x in menus) and len(rows[0]) >= 2
+            and rows[0] == rows[1] and sum(v[1] == steps[1]["actions"][0] for v in rows[0]) == 1)
+
+
 def revisited(state, history, views):
     """Recognize a visually unchanged menu even after a redraw or handle change."""
     def same(other):
