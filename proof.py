@@ -680,6 +680,43 @@ def image_ops(ops):
     return result
 
 
+def reconcile_bounds(goal, filters):
+    """Restore explicit, unambiguous lower/upper bounds on a named computed column."""
+    comparators = {"至少": ">=", "不少于": ">=", "不低于": ">=", "不小于": ">=", "至多": "<=",
+                   "不超过": "<=", "不高于": "<=", "不大于": "<=", "大于": ">", "小于": "<",
+                   "超过": ">", "高于": ">", "低于": "<"}
+    fixes = {}
+    for key, spec in filters.items():
+        if not isinstance(spec, dict) or not isinstance(spec.get("compute"), dict):
+            continue
+        name = spec["compute"].get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
+            continue
+        if sum(isinstance(s, dict) and isinstance(s.get("compute"), dict) and s["compute"].get("name") == name
+               for s in filters.values()) != 1:
+            continue
+        clauses = spec.get("and")
+        if not isinstance(clauses, list):
+            continue
+        for text in re.split(r"[。；;\n]", goal):
+            if re.search(r"排除|舍弃|不要|删除|剔除|去掉|或者|或|若|如果|否则|除外|不含|严禁|忽略|不收", text):
+                continue
+            pattern = (r"(?<![a-zA-Z_0-9])" + re.escape(name) + r"\s*(" + "|".join(comparators)
+                       + r")\s*(" + NUMERIC + r")(?=\s*(?:[，,、。]|的|元|$))")
+            for symbol, value in re.findall(pattern, text):
+                op = comparators[symbol]
+                related = [c for c in clauses if isinstance(c, list) and len(c) == 3 and c[0] == "result"
+                           and c[1] in (">", ">=", "<", "<=") and c[1][0] == op[0]]
+                if any(c[1] == op and number(c[2]) == number(value) for c in related):
+                    continue
+                if related:
+                    raise ValueError("Conflicting compute result bound")
+                clause = ["result", op, value]
+                clauses.append(clause)
+                fixes.setdefault(key, []).append(clause)
+    return fixes
+
+
 def derive(goal, texts, sizes):
     tables, groups, keys = {}, {}, {}
     for n, rows in texts.items():
@@ -735,6 +772,7 @@ def derive(goal, texts, sizes):
                     if calc["insert"] != index + 1:
                         placements[n] = dict(proposed=calc["insert"], required=index + 1)
                         calc["insert"] = index + 1
+            bounds = reconcile_bounds(goal, filters)
             keep, adjusted = check_records(tables, filters, groups)
             output = {n: computed_rows(goal, texts[n], tables[n], keep[n], spec)
                       for n, spec in filters.items() if "compute" in spec}
@@ -772,6 +810,7 @@ def derive(goal, texts, sizes):
                 rows=output,
                 headers_adjusted=adjusted,
                 placements_adjusted=placements,
+                bounds_restored=bounds,
                 blocks={n: g for n, g in groups.items() if g},
                 images=images,
                 audio=audio,

@@ -126,6 +126,95 @@ class ImageSaveTests(unittest.TestCase):
             self.assertTrue(event["resumed_after_format"] and event["preview_restored"])
             self.assertEqual(path.read_bytes(), b"encoded")
 
+    def test_late_picker_still_requires_unique_verified_owner(self):
+        import ensemble
+
+        path = self.root / "delivery" / self.target.name
+        for directory in ("inputs", "delivery"):
+            (self.root / directory).mkdir()
+            (self.root / directory / path.name).write_bytes(b"original")
+        proc = Mock(pid=30)
+        proc.poll.return_value = None
+        trigger = Mock()
+        with (patch.object(savesurface.roam, "private_desktop"),
+              patch.object(savesurface.roam, "handles", side_effect=[[]] * 65 + [[2]]),
+              patch.object(savesurface.roam, "pid", return_value=99),
+              patch.object(savesurface.roam, "render", return_value=None),
+              patch.object(savesurface.relay, "active"),
+              patch.object(savesurface.gui, "GetWindow", return_value=1),
+              patch.object(savesurface.gui, "IsWindowEnabled", return_value=False),
+              patch.object(savesurface.gui, "PostMessage") as send,
+              patch.object(savesurface.time, "sleep"),
+              patch.object(ensemble, "target", return_value=1),
+              patch.object(ensemble, "picture_bound", return_value=True),
+              self.assertRaisesRegex(ValueError, "Unbound image save dialog")):
+            savesurface.export((path.name, proc, 1), None, path, ["mirror"], {"preview_verified": True}, trigger)
+        trigger.assert_called_once_with()
+        send.assert_not_called()
+
+    def test_save_retry_requires_continuously_idle_unchanged_preview(self):
+        import ensemble
+
+        path = self.root / "delivery" / self.target.name
+        for directory in ("inputs", "delivery"):
+            (self.root / directory).mkdir()
+            (self.root / directory / path.name).write_bytes(b"original")
+        proc = Mock(pid=30)
+        proc.poll.return_value = None
+        for observed, same, count in (([1], True, 2), ([1], False, 1), ([1, 3], True, 1), ([], True, 1)):
+            event = dict(method="toolbar", preview_verified=True)
+            trigger = Mock()
+            with (self.subTest(observed=observed, same=same),
+                  patch.object(savesurface.roam, "private_desktop"),
+                  patch.object(savesurface.roam, "handles", side_effect=[observed] + [[1]] * 119),
+                  patch.object(savesurface.roam, "render"),
+                  patch.object(savesurface.relay, "active"),
+                  patch.object(savesurface.gui, "GetWindow", return_value=0),
+                  patch.object(savesurface.gui, "IsWindowEnabled", return_value=True),
+                  patch.object(savesurface.time, "sleep"),
+                  patch.object(ensemble, "target", return_value=1),
+                  patch.object(ensemble, "picture_bound", side_effect=[True, same, same]),
+                  self.assertRaisesRegex(ValueError, "Missing image save dialog|Changed image preview")):
+                savesurface.export((path.name, proc, 1), None, path, ["mirror"], event, trigger)
+            self.assertEqual(trigger.call_count, count)
+            self.assertEqual(bool(event.get("retried_save")), count == 2)
+
+    def test_repaint_dispatches_pending_save_before_retry(self):
+        import ensemble
+
+        path = self.root / "delivery" / self.target.name
+        for directory in ("inputs", "delivery"):
+            (self.root / directory).mkdir()
+            (self.root / directory / path.name).write_bytes(b"original")
+        proc = Mock(pid=30)
+        proc.poll.return_value = None
+        event = dict(method="toolbar", preview_verified=True)
+        trigger = Mock()
+        focus = [1]
+
+        def render(*_):
+            if trigger.called:
+                focus[0] = 2
+
+        with (patch.object(savesurface.roam, "private_desktop"),
+              patch.object(savesurface.roam, "handles", side_effect=lambda _: list(focus)),
+              patch.object(savesurface.roam, "render", side_effect=render),
+              patch.object(savesurface.roam, "pid", return_value=30),
+              patch.object(savesurface.relay, "active"),
+              patch.object(savesurface.gui, "GetWindow", return_value=1),
+              patch.object(savesurface.gui, "GetClassName", return_value="#32770"),
+              patch.object(savesurface.gui, "GetWindowText", return_value="Unrecognized"),
+              patch.object(savesurface.gui, "IsWindowEnabled", side_effect=lambda w: w == focus[0]),
+              patch.object(savesurface.time, "sleep"),
+              patch.object(ensemble, "target", side_effect=lambda *_: focus[0]),
+              patch.object(ensemble, "picture_bound", return_value=True),
+              self.assertRaisesRegex(ValueError, "Unexpected image file picker")):
+            savesurface.export((path.name, proc, 1), None, path, ["mirror"], event, trigger)
+        trigger.assert_called_once_with()
+        self.assertEqual(event["save_observations"], 1)
+        self.assertIn("picker_wait_ms", event)
+        self.assertNotIn("retried_save", event)
+
     def test_modified_copy_rejected_before_trigger(self):
         for directory, value in (("inputs", b"original"), ("delivery", b"changed")):
             (self.root / directory).mkdir()

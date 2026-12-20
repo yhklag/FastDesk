@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastDesk 交付验收"
+  short_description: "只读核验桌面自动化的输入、成品和执行证据，定位失败阶段"
+  default_prompt: "用 $fastdesk-audit 复核这批桌面任务，分开报告文件和整题成功率。"

@@ -29,6 +29,56 @@ def document(rows):
     return docs[0] if len(docs) == 1 else None
 
 
+def value_field(rows, lines):
+    """Only a single focused, writable pane with the entire expected text is eligible."""
+    matches = [r for r in rows if r["kind"] in ("Edit", "Document") and r.get("enabled")
+               and r.get("focusable") and r.get("write") and isinstance(r.get("text"), str)
+               and r["text"].splitlines() == lines]
+    if len(matches) == 1 and matches[0].get("focused"):
+        return matches[0]
+
+
+def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged):
+    """Use the existing UIA write operation, scoped to the observed tree signature."""
+    import ensemble as e
+
+    _, _, root = app
+    title = gui.GetWindowText(root)
+    if active() != root or not unchanged():
+        raise ValueError("Changed document before value replacement")
+    steps.append(event)
+    event.update(source_verified=True, value_pattern=True)
+    data = base64.b64encode(body.encode()).decode()
+    bridge.call(root, f" {field['id']} {view['signature']} write {data}")
+    event["actions"].append("replace verified value")
+
+    def verified():
+        if active() != root:
+            return False
+        pane = value_field(bridge.call(root)["rows"], expected)
+        current = gui.GetWindowText(root)
+        return (pane and pane["id"] == field["id"] and pane["box"] == field["box"]
+                and (current == title or trialedit.marked_title(title, current)))
+
+    if not verified() or not unchanged() or active() != root:
+        raise ValueError("Unconfirmed value replacement")
+    event["buffer_verified"] = True
+    e.guarded_input(app, ["ctrl+s"], event)
+    for _ in range(16):
+        time.sleep(.08)
+        if not unchanged(saved=True):
+            raise ValueError("Invalid document path after save")
+        raw = path.read_bytes()
+        if raw.decode("utf-8-sig").splitlines() != expected:
+            continue
+        time.sleep(.08)
+        if verified() and unchanged(saved=True) and path.read_bytes() == raw:
+            event.update(written=True, verified=True, stable_reads=2)
+            return True
+        break
+    raise ValueError("Value save mismatch")
+
+
 def _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged):
     """Use a managed document's selection API when it does not expose an edit HWND."""
     import ensemble as e
@@ -126,7 +176,7 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
 
     n, proc, root = app
     src = path.parent.parent / "inputs" / n
-    if not e.bounded_rows(expected, source_rows) or not all(line.isascii() for line in expected):
+    if not e.bounded_rows(expected, source_rows):
         return False
     roam.private_desktop()
 
@@ -167,12 +217,19 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
     if not field and w == root:
         if e.matching_editor(root, source_rows):
             return False
-        rows = bridge.call(root)["rows"]
-        if document(rows) and button(rows):
-            def unchanged(saved=False):
-                return (safe(src) and safe(path) and src.read_bytes() == original
-                        and (saved or path.read_bytes() == original))
+        def unchanged(saved=False):
+            return (safe(src) and safe(path) and src.read_bytes() == original
+                    and (saved or path.read_bytes() == original))
 
+        view = bridge.call(root)
+        rows = view["rows"]
+        pane = value_field(rows, source_rows)
+        body = "\n".join(expected)
+        if pane and len(body.encode("utf-16-le")) <= 1024:
+            return _replace_value(app, bridge, path, view, pane, body, expected, steps, event, active, unchanged)
+        if not body.isascii():
+            return False
+        if document(rows) and button(rows):
             return _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged)
         mode = button(rows, mode=True)
         if not mode or active() != root:
@@ -188,7 +245,7 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
                     break
         if not field:
             raise ValueError("No confirmed edit buffer after mode transition")
-    if not field:
+    if not field or not all(line.isascii() for line in expected):
         return False
 
     def read():

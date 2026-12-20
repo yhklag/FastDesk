@@ -160,9 +160,21 @@ Remove-Item Env:DEEPSEEK_API_KEY
 
 第一条 Python 命令只请求软件提名。第二条可下载并校验多轮候选。第三条会启动缓存里的第三方软件，请在执行前检查整个缓存。每次运行选一个不存在的输出目录。在新目录中查看 `delivery`、`summary.json` 和 `trace.json`。比较速度时可以给第三条加 `--mode serial`。在核对成功后，可以在下一次运行加 `--learn-from run-1`，仍需重新提供目标与输入。
 
-当控件树、逐像素比较和已有操作都不能确定下一步时，执行器可按需调用本机 Qwen3-VL 8B，粗分图片、音频、文本、菜单和空白界面。这个分类只给规划提供线索。执行前仍须确认进程、窗口和当前控件，保存后必须回读成品。纯色截图直接回到控件树。一次试验最多分析三个不同的疑难画面。日志中的 `local_views` 和 `vision_unavailable` 分别记录结果和不可用原因。
+### 本地视觉和交付验收
 
-上述分类路径使用 Windows Ollama 自带的 `lib/ollama/llama-server.exe` 和本地已有的 `qwen3-vl:8b`，仅在回环地址监听。它使用四个低优先级 CPU 线程、32 至 128 个图像令牌，启动上限 9 秒，单帧推理上限 6 秒。安装缺少兼容组件时跳过这条路径。截图不会发送给云端视觉模型。文字目标、样本内容和用于规划的界面文字仍可能交给所配置的云服务。
+程序以本机 Windows 的进程、窗口、控件和成品回读为依据。支持从一行明确的工具栏文字发现成对的旋转或翻转控件。模型仅建议区域。候选需要与独立识别出的标签和当前控件位置相符，执行后对比目标预览与导出文件。存在方向歧义或不能确认工作副本时，操作可能中止。对输入只有打开能力的编辑器，系统可以试用文件拖入并核实导入后的目录和文件名。
+
+- 默认 `FASTDESK_LOCAL_VISION=1`。设为 `0` 关闭研究执行器的视觉大模型路径，保留 OCR、控件树和像素比较。日志 `local_vision` 表示开关，`grounding` 和 `local_views` 表示实际返回的位置和分类，`vision_unavailable` 表示降级。
+- `FASTDESK_LOCAL_BACKEND=cpu` 使用本地 Windows Ollama 随附的 llama-server 和已经安装的 Qwen3-VL 8B。也可以试用 `vulkan` 或 `cuda`。GPU 可用性和速度取决于驱动、内存和运行时，建议先验证。图像推理走本地，文字规划仍可能向外部服务提交目标、文件片段和界面文字。
+- 可选的 `gui-actor` 定位后端使用 [GUI-Actor 2B](https://huggingface.co/microsoft/GUI-Actor-2B-Qwen2-VL) 的本地模型目录。单独准备 Python 环境和 torch、transformers 5、accelerate、safetensors、Pillow。只在 CPU 推理时建议使用 CPU 版 torch 和配套 torchvision。部分 CUDA 版即使指定 CPU，库初始化仍可能访问显卡驱动。将 `FASTDESK_ACTOR_PYTHON` 指向该环境的 python.exe，`FASTDESK_ACTOR_MODEL` 指向本地模型目录，`FASTDESK_ACTOR_DEVICE` 默认 cpu。程序校验固定权重摘要，不执行模型仓库中的远程代码。此路径只替换定位，分类仍依赖本地 Qwen3-VL。
+- 对部分 16 位 PCM 时间倒放任务，在缺少原生音频变换时，可以把样本编码为临时图像，在图像编辑器中完成空间变换，然后还原音频并逐样本核验。这条带 `pcm_raster` 标记的路径由引擎与原生软件协作完成。
+
+[fastdesk-audit 技能](skills/fastdesk-audit/SKILL.md) 可以单独使用。Python 3.12 或更新版本可直接运行下面两种只读检查。第一种核对两个平面目录的文件名和字节，第二种核对已有实验回执与磁盘。缺件、内容不符或未完成均返回非零状态。独立评分的规则仍需结合目标审查。
+
+~~~powershell
+python -B skills/fastdesk-audit/scripts/audit.py compare ./delivery ./expected
+python -B skills/fastdesk-audit/scripts/audit.py runs ./experiment
+~~~
 
 编辑器绑定和部分输入有独立限时。UI Automation 查询或命令失去响应时会终止本轮的控件桥，后续观察可重建连接。只有在确定命令尚未发出时才会重新定位并重试。原生字幕以编号、时间码和正文组成的完整记录参与筛选。遇到音频编辑器的 16 位导出量化误差时，程序可分离样本字节并添加间隔编码，通过界面执行变换，再解码并核对每个样本。中间预览、输入和导入线索不会单独算作交付成功。
 

@@ -29,6 +29,81 @@ _RATE = re.compile(r"([\d,. ]+) Hz · (Stereo|Mono)", re.I)
 _TIME = re.compile(r"0:00[.,]000 / (\d+):(\d\d)[.,](\d{3})")
 
 
+def _post_drop(root, path):
+    """Transfer a Unicode DROPFILES block to an owned, drop-enabled window."""
+    import ctypes
+    import struct
+    from ctypes import wintypes
+
+    block = struct.pack("<IiiII", 20, 0, 0, 0, 1) + (str(path) + "\0\0").encode("utf-16-le")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel.GlobalAlloc.restype = wintypes.HANDLE
+    kernel.GlobalLock.argtypes = kernel.GlobalFree.argtypes = kernel.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel.GlobalLock.restype = wintypes.LPVOID
+    handle = kernel.GlobalAlloc(0x42, len(block))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        address = kernel.GlobalLock(handle)
+        if not address:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            ctypes.memmove(address, block, len(block))
+        finally:
+            kernel.GlobalUnlock(handle)
+        gui.PostMessage(root, 0x233, handle, 0)  # WM_DROPFILES. The receiver now owns the block.
+    except Exception:
+        kernel.GlobalFree(handle)
+        raise
+
+
+def _dropped(rows, path):
+    """Require a single WAV entry and its full parent directory on the same visible row."""
+    cells = [r for r in rows if r["enabled"] and r["kind"] == "Text" and r.get("box")]
+    files = [r for r in cells if r["name"].casefold().endswith(".wav")]
+    if len(files) != 1:
+        return False
+    item, = files
+    if item["name"].casefold() == str(path).casefold():
+        return True
+    return item["name"].casefold() == path.name.casefold() and any(
+        r["name"].casefold() == str(path.parent).casefold() and r["box"][1] == item["box"][1] for r in cells)
+
+
+def drop_audio(proc, root, bridge, path, probe):
+    """Try the OS drop target once after a file picker could not be identified."""
+    import ensemble
+
+    roam.private_desktop()
+    relay.active(proc, root)
+    event = probe.setdefault("import", {})
+    original = path.parent.parent / "inputs" / path.name
+    if (event.get("drop_sent") or event.get("path_verified") or not gui.GetWindowLong(root, -20) & 0x10
+            or not gui.IsWindowEnabled(root) or gui.GetParent(root) or ensemble.target(proc, root) != root
+            or path.parent.name != "delivery" or not proof.audio_info(path)
+            or any(p.resolve() != p or not p.is_file() or p.stat().st_nlink != 1 for p in (original, path))
+            or relay.digest(original) != relay.digest(path)):
+        return False
+    rows = bridge.call(root)["rows"]
+    if any(r.get("enabled") and r["name"].casefold().endswith(".wav") for r in rows):
+        return False
+    relay.active(proc, root)
+    if ensemble.target(proc, root) != root:
+        return False
+    event.update(drop_sent=True, method="file drop")
+    _post_drop(root, path)
+    for _ in range(10):
+        time.sleep(.09)
+        relay.active(proc, root)
+        if ensemble.target(proc, root) != root:
+            return False
+        if _dropped(bridge.call(root)["rows"], path) and relay.digest(original) == relay.digest(path):
+            event.update(path_verified=True)
+            return True
+    return False
+
+
 def guarded(state):
     """Identify direct wave documents with a menu bar, not clips in a project."""
     labels = state.get("items", {}).values()

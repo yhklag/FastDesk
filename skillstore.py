@@ -32,7 +32,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_chec
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
               "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
-              "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route"}
+              "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
 
 def _count(counts, key):
@@ -91,7 +91,8 @@ def _record(memory, trace, lesson):
     for i, attempt in enumerate(attempts):
         name, app = attempt["name"], attempt["id"]
         version = str(attempt.get("version") or trace.get("versions", {}).get(app, ""))
-        ext = Path(name).suffix.lower()
+        # A raster carrier is an observed PNG capability, not native WAV support.
+        ext = Path(attempt.get("carrier") or name).suffix.lower()
         caps = memory["capabilities"].setdefault(app, {}).setdefault(version, {})
         counts = caps.setdefault(ext, dict.fromkeys(_COUNTS, 0))
         if not attempt.get("bound"):
@@ -114,6 +115,9 @@ def _record(memory, trace, lesson):
                     _count(counts, "missed_menu" if "menu" in signals else "missed_surface")
             continue
         counts["bound"] += 1
+        opened = attempt.get("import", {})
+        if opened.get("method") == "file drop" and opened.get("path_verified"):
+            _count(counts, "file_drop")
         if i != last_bound[name, app]:
             counts["uncertain"] += 1
             continue
@@ -164,6 +168,9 @@ def _record(memory, trace, lesson):
                     break
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if any(e.get("raster", e).get("method") == "toolbar" and e.get("raster", e).get("pixels_verified")
+                   for e in events[start:]):
+                _count(counts, "raster_toolbar")
             if any(e.get("text_range") and e.get("buffer_verified") for e in events[start:]):
                 _count(counts, "text_range")
             if any(e.get("method") == "canvas_preview" and e.get("history_verified") and e.get("pixels_verified")

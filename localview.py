@@ -1,4 +1,4 @@
-"""Opt-in screen classification using a local Ollama installation's CPU-only llama-server."""
+"""Local scene hints and candidate points. Never dispatch an action from this module."""
 
 import base64
 from contextlib import contextmanager
@@ -63,12 +63,44 @@ def _content(image):
         if count > 2000:
             im = im.crop(region)
     im.thumbnail((320, 224))
+    return _payload(im, "Classify this desktop screenshot as photo, audio, text, menu, or blank. One word only.")
+
+
+def _payload(im, prompt):
     im.info.clear()
     buf = io.BytesIO()
     im.save(buf, "PNG")
     uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     return [{"type": "image_url", "image_url": {"url": uri}},
-            {"type": "text", "text": "Classify this desktop screenshot as photo, audio, text, menu, or blank. One word only."}]
+            {"type": "text", "text": prompt}]
+
+
+def _accelerate(args, env, folder, backend):
+    """Configure one child only. Fail closed if the requested GPU backend is unavailable."""
+    if backend in ("cpu", "gui-actor"):
+        return
+    if backend not in ("vulkan", "cuda"):
+        raise ValueError("Unknown local vision backend")
+    driver = "vulkan" if backend == "vulkan" else "cuda_v13"
+    plugin = folder / driver / ("ggml-" + backend + ".dll")
+    if not plugin.is_file() or plugin.resolve() != plugin:
+        raise FileNotFoundError("Missing Ollama backend")
+    env.update(GGML_BACKEND_PATH=str(plugin), PATH=str(plugin.parent) + os.pathsep + env["PATH"])
+    args.extend(["--no-host", "--no-repack"])
+    if backend == "vulkan":
+        # Constrain Vulkan to the integrated adapter on hybrid Windows machines.
+        root = Path(env["SYSTEMROOT"]) / "System32/DriverStore/FileRepository"
+        manifests = list(root.glob("u*/*/amd-vulkan64.json"))
+        if len(manifests) != 1 or manifests[0].resolve() != manifests[0]:
+            raise FileNotFoundError("Expected one installed AMD Vulkan driver")
+        env.pop("GGML_VK_VISIBLE_DEVICES")
+        env.update(VK_DRIVER_FILES=str(manifests[0]), VK_LOADER_LAYERS_DISABLE="~implicit~")
+        args[args.index("--device") + 1] = "Vulkan0"
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+        args[args.index("--device") + 1] = "CUDA0"
+    args[args.index("-ngl") + 1] = "99"
+    args.remove("--no-mmproj-offload")
 
 
 def _verify_socket(proc, sock):
@@ -102,6 +134,7 @@ class LocalView:
     def __init__(self):
         self._proc = None
         self._lock = threading.Lock()
+        self.backend = os.environ.get("FASTDESK_LOCAL_BACKEND", "cpu")
 
     def __enter__(self):
         return self
@@ -113,11 +146,11 @@ class LocalView:
     def _stop(self):
         if self._proc is not None:
             self._proc.kill()
-            self._proc.wait(timeout=1)
+            self._proc.wait(timeout=3)
             self._proc = None
 
     def _start(self):
-        deadline = time.monotonic() + 9
+        deadline = time.monotonic() + (35 if self.backend in ("vulkan", "cuda") else 15)
         exe = _server()
         weights = _weights(Path(os.environ.get("OLLAMA_MODELS", Path.home() / ".ollama/models")))
         with socket.socket() as free:
@@ -131,6 +164,7 @@ class LocalView:
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
         env.update(PATH=os.pathsep.join((str(exe.parent), str(Path(env["SYSTEMROOT"]) / "System32"))),
                    CUDA_VISIBLE_DEVICES="-1", GGML_VK_VISIBLE_DEVICES="-1", OMP_NUM_THREADS="4")
+        _accelerate(args, env, exe.parent, self.backend)
         self._proc = subprocess.Popen(args, cwd=exe.parent, env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
@@ -171,15 +205,48 @@ class LocalView:
         body = dict(model="local", messages=[dict(role="user", content=content)], temperature=0,
                     max_tokens=4, stream=False, chat_template_kwargs={"enable_thinking": False},
                     grammar="root ::= " + " | ".join(map(json.dumps, _KINDS)))
+        return self._infer(body, _KINDS)
+
+    def locate(self, image, target):
+        """Propose points in the supplied image. Require independent evidence before acting."""
+        if (not isinstance(target, str) or not target.strip() or len(target) > 240
+                or not target.isprintable() or "<|" in target):
+            raise ValueError("Invalid localization target")
+        im = image.convert("RGB")
+        if im.getcolors(1):
+            return []
+        im.thumbnail((1344, 1008))
+        if self.backend == "gui-actor":
+            from actorview import locate
+            with self._lock:
+                self._stop()
+                return locate(im, target, image.size)
+        prompt = ("A desktop editor screenshot. Which single toolbar button can " + target +
+                  "? Return only its center [x,y] using 0-1000 relative to this image. "
+                  "If absent return NONE. No explanation.")
+        body = dict(model="local", messages=[dict(role="user", content=_payload(im, prompt))],
+                    temperature=0, max_tokens=18, stream=False, chat_template_kwargs={"enable_thinking": False},
+                    grammar='root ::= "NONE" | "[" [0-9]{1,4} "," [0-9]{1,4} "]"')
+        raw = self._infer(body)
+        match = re.fullmatch(r"\[([0-9]{1,4}),([0-9]{1,4})\]", raw)
+        if not match:
+            return []
+        x, y = map(int, match.groups())
+        if max(x, y) >= 1000:
+            return []
+        return [(x * image.width // 1000, y * image.height // 1000)]
+
+    def _infer(self, body, labels=None):
         with self._lock:
             try:
                 if self._proc is None:
                     self._start()
-                deadline = time.monotonic() + 6
+                seconds = 6 if labels else 10
+                deadline = time.monotonic() + (24 if self.backend in ("vulkan", "cuda") else seconds)
                 with _limit(self._proc, deadline):
                     result = self._request(deadline, body)
                 label = result["choices"][0]["message"]["content"].strip()
-                if label not in _KINDS:
+                if labels and label not in labels:
                     raise ValueError("Invalid visual class")
                 return label
             except Exception:

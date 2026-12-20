@@ -100,13 +100,35 @@ def export(app, bridge, path, ops, event, trigger, *, picker=None):
             raise ValueError("Unbound image save dialog")
 
     def popup(previous):
-        for _ in range(50):
+        slow_picker = previous == root and event.get("preview_verified")
+        started = time.monotonic()
+        idle = slow_picker and event.get("method") == "toolbar" and gui.IsWindowEnabled(root)
+        for attempt in range(120 if slow_picker else 50):
             time.sleep(.07)
             if proc.poll() is not None:
                 break
-            windows = [w for w in roam.handles(proc) if w not in (root, previous) and gui.GetWindow(w, 4) == root]
+            available = roam.handles(proc)
+            idle = idle and available == [root] and gui.IsWindowEnabled(root)
+            if idle and attempt in (10, 35):
+                # A repaint can dispatch a pending Save. Observe the owner again on the next poll.
+                unchanged()
+                relay.active(proc, root)
+                preview = roam.render(proc, root)
+                event["save_observations"] = event.get("save_observations", 0) + 1
+                if gui.IsWindowEnabled(root) and not e.picture_bound(source, preview, ops):
+                    raise ValueError("Changed image preview")
+                continue
+            if idle and attempt == 42:
+                unchanged()
+                relay.active(proc, root)
+                event["retried_save"] = True
+                trigger()
+                continue
+            windows = [w for w in available if w not in (root, previous) and gui.GetWindow(w, 4) == root]
             if len(windows) == 1 and not gui.IsWindowEnabled(root):
                 owned(windows[0])
+                if slow_picker:
+                    event["picker_wait_ms"] = round((time.monotonic() - started) * 1000)
                 return windows[0]
         raise ValueError("Missing image save dialog")
 
