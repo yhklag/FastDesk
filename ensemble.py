@@ -5107,7 +5107,8 @@ def run(tmp, x, port):
                 # A narrow, single-row menu often localizes well along only its long axis.
                 point = buffercommit.menu_point(points, frame.size, x, y)
                 if point:
-                    hit.update(accepted=point, used=True, row_aligned=point != tuple(points[0]))
+                    hit.update(accepted=point, used=True, row_aligned=point != tuple(points[0]),
+                               changed_point=point != (x, y))
                     return point
             except (ValueError, RuntimeError, OSError, TimeoutError) as err:
                 log["vision_unavailable"] = type(err).__name__
@@ -5467,8 +5468,12 @@ def run(tmp, x, port):
                         remedies = {key for ext, stats in history.items() if ext in TEXT_EXTENSIONS
                                     for key in stats.get("evidence", {})
                                     if key in {"lost_after_save", "shortcut_rejected", "visual_menu", "save_notice"}}
-                        # A verified menu can be rediscovered locally without repeating expensive inference.
-                        def locate(frame, text, x, y):
+                        def locate(frame, text, x, y, size, box):
+                            hwnd, previous, choices, _ = states[n]
+                            if hwnd == apps[n][2] and buffercommit.same_heading(
+                                    previous, choices, size, box, frame, text, x, y):
+                                log.setdefault("stable_headings", []).append(evidence["key"])
+                                return x, y
                             return localize_heading(n, frame, text, x, y)
                         if expected and timed("inspect buffer", n, docbuffer.commit, apps[n], bridge, work / n,
                                               texts[n], expected, log["steps"][n], evidence["key"],

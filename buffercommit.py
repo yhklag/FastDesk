@@ -20,6 +20,16 @@ def _heading(labels):
             return title, x, y
 
 
+def same_heading(previous, choices, size, box, strip, heading, x, y):
+    """Check a fresh strip against the previous full-window OCR and unchanged pixels."""
+    if previous.size != size or previous.crop(box).tobytes() != strip.tobytes():
+        return False
+    labels = [(s, u, v) for s, u, v, kind, _ in choices.values() if kind == "ocr"]
+    hit = _heading(labels)
+    return bool(hit and hit[0].casefold() == heading.casefold()
+                and abs(hit[1] - box[0] - x) <= 3 and abs(hit[2] - box[1] - y) <= 3)
+
+
 def menu_point(points, size, x, y):
     """Corroborate one visual proposal within a single OCR-confirmed menu strip."""
     width, height = size
@@ -86,7 +96,7 @@ def save(app, bridge, field, event, confirm, *, path, locate=None):
 
     x, y = box[0] + u, box[1] + v
     if locate:
-        px, py = locate(strip, heading, u, v)
+        px, py = locate(strip, heading, u, v, frame.size, box)
         if abs(px-u) <= 6 and abs(py-v) <= 5 and 0 < py < strip.height:
             x, y = box[0] + px, box[1] + py
     if (not confirm() or e.present(proc) != [root] or not current()

@@ -59,6 +59,23 @@ def save_receipt(rows, filename):
         return buttons[0]
 
 
+def _notice_point(h, rows, ok):
+    """Only a single unobscured button drawn directly on the owned modal."""
+    x, y, w, height = ok["box"]
+    left, top = gui.ScreenToClient(h, (x, y))
+    width, bottom = gui.GetClientRect(h)[2:]
+    if left < 0 or top < 0 or min(w, height) < 8 or left + w > width or top + height > bottom:
+        return False
+    u, v = x + w // 2, y + height // 2
+    for r in rows:
+        if r is ok:
+            continue
+        a, b, c, d = r["box"]
+        if a <= u < a + c and b <= v < b + d:
+            return False
+    return gui.ChildWindowFromPointEx(h, (left + w // 2, top + height // 2), 0) == h
+
+
 def _resume_saved(app, bridge, event, on_disk):
     """Recover through an owned confirmation only after the expected bytes were seen."""
     name, proc, root = app
@@ -76,7 +93,16 @@ def _resume_saved(app, bridge, event, on_disk):
     if (not ok or gui.IsWindowEnabled(root) or gui.GetWindow(h, 4) != root
             or roam.handles(proc) != [h] or not on_disk()):
         raise ValueError("Unconfirmed save notice")
-    bridge.call(h, f" {ok['id']} {view['signature']} press AA==")
+    if _notice_point(h, view["rows"], ok):
+        fresh = bridge.call(h)
+        if (fresh["signature"] != view["signature"] or save_receipt(fresh["rows"], name) != ok
+                or not _notice_point(h, view["rows"], ok) or gui.IsWindowEnabled(root)
+                or gui.GetWindow(h, 4) != root or roam.handles(proc) != [h] or not on_disk()):
+            raise ValueError("Changed save notice")
+        relay.tap(proc, h, ok)
+        event["notice_tap"] = True
+    else:
+        bridge.call(h, f" {ok['id']} {view['signature']} press AA==")
     event["actions"].append("acknowledge saved document")
     event["dismissed_notice"] = True
     for _ in range(14):
@@ -102,10 +128,13 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
     bridge.call(root, f" {field['id']} {view['signature']} write {data}")
     event["actions"].append("replace verified value")
 
-    def verified():
+    def verified(expected_button=None):
         if active() != root:
             return False
-        pane = value_field(bridge.call(root)["rows"], expected)
+        rows = bridge.call(root)["rows"]
+        if expected_button and button(rows) != expected_button:
+            return False
+        pane = value_field(rows, expected)
         current = gui.GetWindowText(root)
         return (pane and pane["id"] == field["id"] and pane["box"] == field["box"]
                 and (current == title or trialedit.marked_title(title, current)))
@@ -116,8 +145,7 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
     # A previously interrupted menu save warrants looking for an independent toolbar control.
     alternative = button(view["rows"]) if "lost_after_save" in event.get("learned_recovery", ()) else None
     if alternative and alternative.get("invoke"):
-        fresh = bridge.call(root)
-        if (button(fresh["rows"]) != alternative or not verified() or not unchanged() or active() != root):
+        if not verified(alternative) or not unchanged() or active() != root:
             raise ValueError("Changed toolbar save control")
         e.point(app[1], root, *e.seek.center(root, alternative))
         event["actions"].append("press save")
