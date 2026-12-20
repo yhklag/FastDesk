@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastDesk 高速原生输入"
+  short_description: "确认窗口、字段和原文后一次替换普通草稿文本，两次回读核实"
+  default_prompt: "用 $fastdesk-input 检查我指定的备注框，确认旧值一致后填入新备注，不提交。"

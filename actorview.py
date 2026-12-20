@@ -1,7 +1,7 @@
 """Optional offline grounding for microsoft/GUI-Actor-2B-Qwen2-VL (no remote model code).
 
 The caller needs a separate Python environment with torch, transformers 5, accelerate,
-safetensors and Pillow. The worker accepts one local image, emits points, then exits.
+safetensors and Pillow. A private worker may serve several frames within one task.
 """
 
 import hashlib
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 # Pinned to Hugging Face commit 8f87b366d004425a9823502553e2097c71116ece.
@@ -24,7 +25,7 @@ def _local(name):
     return path
 
 
-def locate(image, target, size):
+def _start():
     python = _local("FASTDESK_ACTOR_PYTHON")
     root = _local("FASTDESK_ACTOR_MODEL")
     device = os.environ.get("FASTDESK_ACTOR_DEVICE", "cpu")
@@ -39,18 +40,63 @@ def locate(image, target, size):
     env.update(PATH=os.pathsep.join((str(python.parent), str(Path(env["SYSTEMROOT"]) / "System32"))),
                HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", OMP_NUM_THREADS="4",
                CUDA_VISIBLE_DEVICES="0" if device == "cuda" else "-1")
-    body = io.BytesIO()
-    body.write(json.dumps(target).encode() + b"\n")
-    image.info.clear()
-    image.save(body, "PNG")
-    result = subprocess.run([python, "-IB", Path(__file__).resolve(), root, device], env=env,
-                            input=body.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                            timeout=60, check=True)
-    rows = json.loads(result.stdout)
-    if not isinstance(rows, list) or len(rows) > 3:
-        raise ValueError("Invalid GUI-Actor output")
-    return [(int(x * size[0]), int(y * size[1])) for x, y in rows if 0 <= x < 1 and 0 <= y < 1]
+    return subprocess.Popen([python, "-IB", Path(__file__).resolve(), root, device], env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+
+
+class Session:
+    """Owned by one LocalView, serialized by its lock. No listener or global process."""
+
+    def __init__(self):
+        self.process = None
+
+    def close(self):
+        proc, self.process = self.process, None
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            finally:
+                proc.stdout.close()
+                proc.stdin.close()
+
+    def request(self, image, target, size):
+        from localview import _limit
+
+        body = io.BytesIO()
+        image.info.clear()
+        image.save(body, "PNG")
+        header = json.dumps([target, body.tell()]).encode() + b"\n"
+        try:
+            deadline = time.monotonic() + (60 if self.process is None else 20)
+            if self.process is None:
+                self.process = _start()
+            proc = self.process
+            with _limit(proc, deadline):
+                proc.stdin.write(header)
+                proc.stdin.write(body.getbuffer())
+                proc.stdin.flush()
+                reply = proc.stdout.readline(1024)
+                if not reply.endswith(b"\n"):
+                    raise ValueError("Incomplete GUI-Actor reply")
+                rows = json.loads(reply)
+            if not isinstance(rows, list) or len(rows) > 3:
+                raise ValueError("Invalid GUI-Actor output")
+            return [(int(x * size[0]), int(y * size[1])) for x, y in rows if 0 <= x < 1 and 0 <= y < 1]
+        except Exception:
+            self.close()
+            raise
+
+
+def locate(image, target, size, *, session=None):
+    if session is not None:
+        return session.request(image, target, size)
+    worker = Session()
+    try:
+        return worker.request(image, target, size)
+    finally:
+        worker.close()
 
 
 def _load(root, device):
@@ -116,6 +162,13 @@ def _predict(image, target, backbone, head, processor):
 if __name__ == "__main__":
     from PIL import Image
 
-    instruction = json.loads(sys.stdin.buffer.readline())
-    frame = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("RGB")
-    print(json.dumps(_predict(frame, instruction, *_load(Path(sys.argv[1]), sys.argv[2]))))
+    model = None
+    while header := sys.stdin.buffer.readline(4096):
+        instruction, length = json.loads(header)
+        if type(length) is not int or not 0 < length <= 8 << 20:
+            raise ValueError("Invalid frame length")
+        frame = Image.open(io.BytesIO(sys.stdin.buffer.read(length))).convert("RGB")
+        if model is None:
+            model = _load(Path(sys.argv[1]), sys.argv[2])
+        print(json.dumps(_predict(frame, instruction, *model)), flush=True)
+        del frame, instruction

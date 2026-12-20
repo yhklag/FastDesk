@@ -1,8 +1,9 @@
+import io
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -56,6 +57,57 @@ class LocateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     actorview.locate(self.region, "save", self.region.size)
             run.assert_not_called()
+
+    def test_actor_reuses_only_within_one_view(self):
+        first = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[[0.25,0.5]]\n[]\n"))
+        second = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[[0.5,0.25]]\n"))
+        with patch.object(actorview, "_start", side_effect=[first, second]) as launch:
+            with localview.LocalView() as view:
+                view.backend = "gui-actor"
+                self.assertEqual(view.locate(self.region, "undo"), [(240, 100)])
+                self.assertEqual(view.locate(self.region, "redo"), [])
+                self.assertEqual(launch.call_count, 1)
+                self.assertIn(b'"undo"', first.stdin.getvalue())
+                self.assertIn(b'"redo"', first.stdin.getvalue())
+                first.kill.assert_not_called()
+            first.kill.assert_called_once()
+            first.wait.assert_called_once_with(timeout=3)
+            self.assertTrue(first.stdin.closed and first.stdout.closed)
+            with localview.LocalView() as view:
+                view.backend = "gui-actor"
+                self.assertEqual(view.locate(self.region, "undo"), [(480, 50)])
+            self.assertEqual(launch.call_count, 2)
+            second.kill.assert_called_once()
+
+    def test_actor_discards_truncated_reply_without_replay(self):
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[[0.2,0.2]]"))
+        with patch.object(actorview, "_start", return_value=proc) as launch, localview.LocalView() as view:
+            view.backend = "gui-actor"
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                view.locate(self.region, "undo")
+            launch.assert_called_once()
+            self.assertIsNone(view._actor.process)
+        proc.kill.assert_called_once()
+
+    def test_actor_timeout_closes_owned_process(self):
+        proc = Mock(stdin=io.BytesIO(), stdout=Mock())
+        proc.stdout.readline.side_effect = TimeoutError
+        with patch.object(actorview, "_start", return_value=proc):
+            with self.assertRaises(TimeoutError):
+                actorview.locate(self.region, "find", self.region.size)
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=3)
+        proc.stdout.close.assert_called_once()
+
+    def test_actor_stops_before_switching_to_classifier(self):
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[]\n"))
+        with patch.object(actorview, "_start", return_value=proc), localview.LocalView() as view:
+            view.backend = "gui-actor"
+            view.locate(self.region, "find")
+            with patch.object(view, "_start", side_effect=FileNotFoundError):
+                with self.assertRaises(FileNotFoundError):
+                    view.classify(self.region)
+            proc.kill.assert_called_once()
 
     def test_vulkan_offload_confined_to_driver_subfolder(self):
         with tempfile.TemporaryDirectory() as tmp:

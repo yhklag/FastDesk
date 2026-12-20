@@ -133,6 +133,7 @@ class LocalView:
 
     def __init__(self):
         self._proc = None
+        self._actor = None
         self._lock = threading.Lock()
         self.backend = os.environ.get("FASTDESK_LOCAL_BACKEND", "cpu")
 
@@ -144,6 +145,9 @@ class LocalView:
             self._stop()
 
     def _stop(self):
+        if self._actor is not None:
+            self._actor.close()
+            self._actor = None
         if self._proc is not None:
             self._proc.kill()
             self._proc.wait(timeout=3)
@@ -156,14 +160,15 @@ class LocalView:
         with socket.socket() as free:
             free.bind((_HOST, 0))
             self._port = free.getsockname()[1]
+        threads = "6" if self.backend == "cpu" and (os.cpu_count() or 1) >= 12 else "4"
         args = [exe, "--host", _HOST, "--port", str(self._port), "--offline", "--no-webui",
-                "--device", "none", "-ngl", "0", "-np", "1", "-c", "1024", "-t", "4", "-tb", "4",
+                "--device", "none", "-ngl", "0", "-np", "1", "-c", "1024", "-t", threads, "-tb", threads,
                 "--no-mmproj-offload", "--no-warmup", "--reasoning", "off", "--image-min-tokens", "32",
                 "--image-max-tokens", "128", "-m", weights, "--mmproj", weights,
                 "--chat-template", "chatml", "--reasoning-format", "none"]
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
         env.update(PATH=os.pathsep.join((str(exe.parent), str(Path(env["SYSTEMROOT"]) / "System32"))),
-                   CUDA_VISIBLE_DEVICES="-1", GGML_VK_VISIBLE_DEVICES="-1", OMP_NUM_THREADS="4")
+                   CUDA_VISIBLE_DEVICES="-1", GGML_VK_VISIBLE_DEVICES="-1", OMP_NUM_THREADS=threads)
         _accelerate(args, env, exe.parent, self.backend)
         self._proc = subprocess.Popen(args, cwd=exe.parent, env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -217,10 +222,12 @@ class LocalView:
             return []
         im.thumbnail((1344, 1008))
         if self.backend == "gui-actor":
-            from actorview import locate
+            from actorview import Session, locate
             with self._lock:
-                self._stop()
-                return locate(im, target, image.size)
+                if self._actor is None:
+                    self._stop()
+                    self._actor = Session()
+                return locate(im, target, image.size, session=self._actor)
         prompt = ("A desktop editor screenshot. Which single toolbar button can " + target +
                   "? Return only its center [x,y] using 0-1000 relative to this image. "
                   "If absent return NONE. No explanation.")
@@ -239,6 +246,8 @@ class LocalView:
     def _infer(self, body, labels=None):
         with self._lock:
             try:
+                if self._actor is not None:
+                    self._stop()
                 if self._proc is None:
                     self._start()
                 seconds = 6 if labels else 10

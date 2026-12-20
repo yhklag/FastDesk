@@ -161,6 +161,14 @@ def insertion_requirement(goal, header):
             if len(parts) == 3 and header.index(parts[1]) != index:
                 raise ValueError("Nonadjacent insertion anchors")
             matches.add((label, index))
+    # An expression can sit between a computed label and its requested position.
+    for m in re.finditer(r"(?<!\w)([a-zA-Z_][\w.-]{0,31})\s*(?:为|是|等于|=)\s*"
+                         + anchor + r"\s*(?:加|减|乘|除以|[+*/-])\s*" + anchor
+                         + r"\s*[,，]\s*(?:放在|放到|置于|插入到)\s*" + anchor
+                         + r"\s*列?\s*(?:的|之)?(后面?|前面?|右侧|左侧)", goal):
+        if any(header.count(s) != 1 for s in m.groups()[1:4]):
+            raise ValueError("Ambiguous reference column")
+        matches.add((m[1], header.index(m[4]) + int(m[5][0] in "后右")))
     # A named field can precede its anchor, as in "新增 cost 紧跟 amount".
     for m in re.finditer(r"(?:新增|添加|插入|增加|加入)\s*(?:一列|列|字段|名为)?\s*"
                          + name + r"\s*列?\s*(紧跟|紧接|紧挨在|放在|置于|放到)\s*" + anchor

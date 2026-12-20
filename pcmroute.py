@@ -116,7 +116,7 @@ def raster_pass(path, perform, receipt):
         receipt.update(pixel_count=count, raster_verified=True, padding=pad, raster_digest=_digest(dst).hex())
 
 
-def _plane_image(payload, stride):
+def _plane_image(payload, stride, operation="reverse"):
     """Pack each byte lane in time order, leaving coarse luminance as a visual fingerprint."""
     import numpy as np
     from PIL import Image
@@ -128,7 +128,13 @@ def _plane_image(payload, stride):
     height = max(384, (count + width - 1) // width)
     start = (width * height - count) // 2
     data = np.zeros(width * height, dtype=np.uint8)
-    data[start:start + count] = np.frombuffer(payload, dtype=np.uint8).reshape(-1, stride).T.ravel()
+    planes = np.frombuffer(payload, dtype=np.uint8).reshape(-1, stride).T
+    if operation == "swap" and stride == 4:
+        # A half-turn exchanges the two channels, with both byte and time order restored.
+        planes = np.concatenate((planes[:2], planes[2:][::-1, ::-1]))
+    elif operation != "reverse":
+        raise ValueError("Unsupported PCM plane mapping")
+    data[start:start + count] = planes.ravel()
     # Distinct, low-frequency texture remains visible at different zoom levels.
     size = width // 12, height // 12
     texture = hashlib.shake_256(payload).digest(size[0] * size[1])
@@ -138,7 +144,7 @@ def _plane_image(payload, stride):
     return Image.fromarray(rgb.reshape(height, width, 3))
 
 
-def _raster_source(path, png):
+def _raster_source(path, png, operation):
     import pcmtools
     import roam
 
@@ -151,14 +157,14 @@ def _raster_source(path, png):
         raise ValueError("Invalid PCM raster workspace")
     head, payload, trailer = pcmtools._split(path)
     stride = proof.audio_info(path)["channels"] * 2
-    return head, payload, trailer, stride, _plane_image(payload, stride)
+    return head, payload, trailer, stride, _plane_image(payload, stride, operation)
 
 
-def stage_raster(path, directory):
+def stage_raster(path, directory, operation="reverse"):
     """Stage a single ordered image without changing the source or delivery WAV."""
     src = directory / "inputs" / "samples.png"
     png = directory / "delivery" / src.name
-    *_, image = _raster_source(path, png)
+    *_, image = _raster_source(path, png, operation)
     src.parent.mkdir(parents=True)
     png.parent.mkdir()
     with src.open("xb") as f:
@@ -168,7 +174,7 @@ def stage_raster(path, directory):
     return png
 
 
-def finish_raster(path, png, event):
+def finish_raster(path, png, event, operation="reverse"):
     """Decode a GUI's verified half-turn, putting the byte lanes back in their original slots."""
     import numpy as np
     from PIL import Image
@@ -176,7 +182,7 @@ def finish_raster(path, png, event):
     src = png.parent.parent / "inputs" / png.name
     original = path.parent.parent / "inputs" / path.name
     before = _digest(path)
-    head, payload, trailer, stride, expected = _raster_source(path, png)
+    head, payload, trailer, stride, expected = _raster_source(path, png, operation)
     digest = _digest(png)
     if (not event.get("actions") or _digest(src) == digest or not proof.image_matches(src, png, ["half"])):
         raise ValueError("Missing verified half-turn")
@@ -188,15 +194,20 @@ def finish_raster(path, png, event):
     red, green, blue = pixels[start:start + len(payload)].T
     lanes = ((red & 7) << 5) | ((green & 3) << 3) | (blue & 7)
     # A half-turn reverses the order of the planes as well as the frames within each plane.
-    raw = lanes.reshape(stride, -1)[::-1, :].T.tobytes()
+    planes = lanes.reshape(stride, -1)
+    if operation == "swap":
+        planes = np.concatenate((planes[:2], planes[2:][::-1, ::-1]))
+    else:
+        planes = planes[::-1, :]
+    raw = planes.T.tobytes()
     with tempfile.TemporaryDirectory(dir=path.parent.parent) as directory:
         candidate = Path(directory) / path.name
         candidate.write_bytes(head + raw + trailer)
-        if (not proof.audio_matches(original, candidate, ["reverse"]) or _digest(candidate) == before
+        if (not proof.audio_matches(original, candidate, [operation]) or _digest(candidate) == before
                 or _digest(path) != before or _digest(original) != before or _digest(png) != digest):
             raise ValueError("Unverified raster audio result")
         os.replace(candidate, path)
-    event.update(raster_verified=True, raster_digest=digest.hex(), confirmed_audio=["reverse"],
+    event.update(raster_verified=True, raster_digest=digest.hex(), confirmed_audio=[operation],
                  samples_verified=True, save_verified=True, written=True, frames=len(payload) // stride)
 
 

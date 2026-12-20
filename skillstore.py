@@ -31,7 +31,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_chec
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
-              "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
+              "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
 
@@ -168,6 +168,10 @@ def _record(memory, trace, lesson):
                     break
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if (opened.get("method") == "observed menu" and opened.get("path_verified")
+                    and any(e.get("method") == "document_buffer" and e.get("source_verified")
+                            and e.get("buffer_verified") and e.get("written") for e in events[start:])):
+                _count(counts, "picker_buffer")
             if any(e.get("raster", e).get("method") == "toolbar" and e.get("raster", e).get("pixels_verified")
                    for e in events[start:]):
                 _count(counts, "raster_toolbar")

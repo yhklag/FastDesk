@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastDesk 跨窗口核对"
+  short_description: "读取两个窗口中的同一条记录，核对指定字段并列出数值差额"
+  default_prompt: "用 $fastdesk-reconcile 核对两个已授权窗口中相同货号的库存，列出差额。"

@@ -31,7 +31,7 @@ def private_desktop():
         raise RuntimeError("Not a private desktop")
 
 
-def launch(cache, root, info, source, *, extract=None):
+def launch(cache, root, info, source, *, extract=None, library=None):
     private_desktop()
     if info["exe"].lower() in {str(p.info["name"]).lower() for p in psutil.process_iter(["name"])}:
         raise RuntimeError("Already running")
@@ -41,6 +41,9 @@ def launch(cache, root, info, source, *, extract=None):
     home.mkdir()
     for name in ("Desktop", "Documents", "Pictures", "Music", "Downloads"):
         (home / name).mkdir()
+    if library is not None:
+        import librarybind
+        librarybind.seed(home, library, source)
     env = {
         k: os.environ[k]
         for k in (

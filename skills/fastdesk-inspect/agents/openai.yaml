@@ -1,0 +1,4 @@
+interface:
+  display_name: "FastDesk 软件界面侦察"
+  short_description: "只读检查指定窗口的可见原生控件、位置和菜单，辨认可操作范围"
+  default_prompt: "用 $fastdesk-inspect 看看指定窗口里有哪些菜单和原生输入框。"

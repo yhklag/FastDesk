@@ -63,7 +63,10 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
     if not verified() or not unchanged() or active() != root:
         raise ValueError("Unconfirmed value replacement")
     event["buffer_verified"] = True
-    e.guarded_input(app, ["ctrl+s"], event)
+    if not e.menuview.command(app[1], root, bridge, e.menuview.FILES, e.menuview.SAVE, event):
+        e.guarded_input(app, ["ctrl+s"], event)
+    else:
+        event["actions"].append(event["commands"][-1][1])
     for _ in range(16):
         time.sleep(.08)
         if not unchanged(saved=True):
