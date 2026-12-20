@@ -524,6 +524,12 @@ def records(lines):
                 groups.append([])
             groups[-1].append(i)
     if len(groups) >= 2 and min(map(len, groups)) >= 2:
+        # A numbered, timed paragraph is a single record. Keep each line and its original timestamp.
+        stamp = r"\d{2,}:[0-5]\d:[0-5]\d[,.]\d{3}"
+        if all(len(g) >= 3 and lines[g[0] - 1].strip().isdigit()
+               and re.fullmatch(rf"({stamp})\s*-->\s*({stamp})", lines[g[1] - 1].strip()) for g in groups):
+            return [[lines[g[0] - 1].strip(), lines[g[1] - 1],
+                     "\n".join(lines[i - 1] for i in g[2:])] for g in groups], groups, ("id", "time", "text")
         pairs = [[re.fullmatch(r'([\w.-]+)(?:\s*[:=]\s*|\s+)(.*)', lines[i - 1]) for i in g] for g in groups]
         if all(m for group in pairs for m in group):
             keys = [tuple(m[1] for m in group) for group in pairs]

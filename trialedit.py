@@ -235,9 +235,17 @@ def save_command(paths):
     """Accept a single enabled in-place save, never Save As or Save All."""
     hits = [(name, cmd) for name, cmd, enabled in paths if enabled
             and type(cmd) is int and 0 < cmd <= 65535
-            and name.casefold() in ("file > save", "文件 > 保存", "fichier > enregistrer",
-                                    "datei > speichern", "archivo > guardar", "file > salva")]
+            and re.sub(r"\s*\([a-z]\)(?= > |$)", "", name.casefold()) in (
+                "file > save", "文件 > 保存", "fichier > enregistrer",
+                "datei > speichern", "archivo > guardar", "file > salva")]
     return hits[0] if len(hits) == 1 else None
+
+
+def marked_title(before, after):
+    """A single modification mark may be inside the filename's brackets."""
+    return (after.count("*") == 1 and (
+        after.strip(" *") == before.strip()
+        or re.sub(r"\s*\*(?=\])", "", after) == before))
 
 
 def try_native(app, state, rows, expected, path, steps):
@@ -315,6 +323,8 @@ def try_native(app, state, rows, expected, path, steps):
             raise ValueError("Lost selection on retry")
 
         use_keys = state[3].get("layout_keys") and all(s.isascii() and "\t" not in s for s in expected)
+        tab_key = (focus != root and state[3].get("probe", {}).get("selection_feedback")
+                   and any("\t" in s for s in expected) and engine.gui.GetMenu(root))
         if use_keys:
             event.update(strategy="keyboard layout", layout_keys=True)
             type_keys(app, focus, "\n".join(expected), validate)
@@ -331,6 +341,12 @@ def try_native(app, state, rows, expected, path, steps):
                     if engine.focus_child(proc, root) != focus:
                         raise ValueError("Native input focus changed")
                 unit = int.from_bytes(body[j:j+2], "little")
+                if unit == 9 and tab_key:
+                    # Custom native panes can discard WM_CHAR for tabs. Verify the key stayed in the pane.
+                    key("tab")
+                    if engine.focus_child(proc, root) != focus:
+                        raise ValueError("Tab moved focus away from document")
+                    continue
                 engine.gui.PostMessage(focus, 258, unit, 1)
         event["actions"].append("type checked rows")
         time.sleep(0.09)
@@ -346,7 +362,7 @@ def try_native(app, state, rows, expected, path, steps):
         title = engine.gui.GetWindowText(root)
         menu = None
         if not turn and "*" not in initial_title and "*" in title:
-            if (title.strip(" *") != initial_title.strip()
+            if (not marked_title(initial_title, title)
                     or (re.search(r"[\\/]", title) and not engine.bound_copy(title, path))):
                 raise ValueError("Dirty document binding changed")
             menu = save_command(engine.relay.menu_paths(proc, root))

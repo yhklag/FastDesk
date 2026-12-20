@@ -9,6 +9,27 @@ import trialedit
 
 
 class DocumentTests(unittest.TestCase):
+    def test_managed_document_requires_one_focusable_pane(self):
+        view = dict(id=0, kind="Document", enabled=True, focusable=True)
+        self.assertEqual(docbuffer.document([view]), view)
+        for rows in ([view, view], [dict(view, enabled=False)], [dict(view, focusable=False)],
+                     [dict(view, kind="Text")]):
+            self.assertIsNone(docbuffer.document(rows))
+
+    def test_filename_decoration_does_not_allow_a_different_filename(self):
+        before = "[input.csv] - Editor"
+        self.assertTrue(trialedit.marked_title(before, "[input.csv *] - Editor"))
+        self.assertTrue(trialedit.marked_title(before, "*" + before))
+        for after in ("[other.csv *] - Editor", "[input.csv *] - Other", "[input*.csv] - Editor",
+                      "[input.csv **] - Editor", "[input.csv *] - Editor / input.csv"):
+            self.assertFalse(trialedit.marked_title(before, after))
+
+    def test_localized_mnemonics_still_require_unambiguous_save(self):
+        save = ("文件(F) > 保存(S)", 2, True)
+        self.assertEqual(trialedit.save_command([save]), save[:2])
+        self.assertIsNone(trialedit.save_command([save, ("File > Save", 3, True)]))
+        self.assertIsNone(trialedit.save_command([("文件(F) > 另存为(A)", 2, True)]))
+
     def test_edit_mode_requires_unique_enabled_button(self):
         row = dict(kind="Button", name="切换到编辑模式 (F2)", enabled=True)
         self.assertEqual(docbuffer.button([row], mode=True), row)

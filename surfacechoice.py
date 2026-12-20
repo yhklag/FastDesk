@@ -359,7 +359,92 @@ def _inline_edit(app, bridge, source, path, ops, event, digest):
     return True
 
 
+_PREVIEW = re.compile(r"(?i)\b(?:canvas|image)\b.*\bbefore\b.*\b(?:applied|committed)\b|应用前.*预览")
+_FILE_MENU = r"(?i)file|文件"
+
+
+def _pending_preview(state, ops, history):
+    return bool(len(ops) == 1 and ops[0] in _EFFECTS and history
+                and state.get("view") == "editor" and len(state.get("windows", [])) == 1
+                and state.get("dirty") and state.get("invokable") == {}
+                and not state.get("checked_ops") and state.get("pending_op") == ops[0]
+                and history[-1].get("matched") == "tree" and history[-1].get("predicted") == ops
+                and history[-1].get("expected") == ops[0]
+                and any(_PREVIEW.search(s) for s in state.get("text", [])))
+
+
+def _preview_control(rows):
+    """A two-option overlay may expose only a description and anonymous controls."""
+    notes = [r for r in rows if r["enabled"] and r["kind"] == "Text" and _PREVIEW.search(r["name"])]
+    if len(notes) != 1 or any(r["enabled"] and r["kind"] in ("Edit", "Document") for r in rows):
+        raise ValueError("Unverified canvas overlay")
+    x, y, w, h = notes[0]["box"]
+    options = []
+    for r in rows:
+        if r["enabled"] and r.get("invoke") and r.get("focusable") and r["kind"] in ("Button", "Custom"):
+            left, top, width, height = r["box"]
+            if x <= left < left + width <= x + w and y + h <= top <= y + 2*h and 0 < height <= 3*h:
+                options.append(r)
+    if len(options) != 2 or not any(not r["enabled"] and r["kind"] == "Button"
+                                    and re.fullmatch(_FILE_MENU, r["name"]) for r in rows):
+        raise ValueError("Ambiguous preview controls")
+    a, b = sorted(options, key=lambda r: r["box"][0])
+    if a["box"][1] != b["box"][1] or a["box"][0] + a["box"][2] >= b["box"][0]:
+        raise ValueError("Unexpected preview layout")
+    if all(r["kind"] == "Custom" and not r["name"] and not r.get("help") for r in options):
+        # A tentative choice only. The live edit history must confirm the effect before saving.
+        return b, "preview"
+    apply = [r for r in options if r["kind"] == "Button" and re.fullmatch(r"(?i)apply|commit|应用", r["name"])]
+    if len(apply) != 1:
+        raise ValueError("Missing preview confirmation")
+    return apply[0], "press"
+
+
+def _resume_preview(app, bridge, source, path, ops, event, digest):
+    import ensemble as e
+
+    name, proc, root = app
+    title = gui.GetWindowText(root)
+    if (len(ops) != 1 or ops[0] not in _EFFECTS or not title.startswith("*" + name)
+            or (re.search(r"[\\/]", title) and not e.bound_copy(title, path)) or source.samefile(path)):
+        raise ValueError("Unbound preview document")
+
+    def bound():
+        relay.active(proc, root)
+        if (e.target(proc, root) != root or gui.GetWindowText(root) != title or not gui.IsWindowEnabled(root)
+                or any(f.resolve() != f or f.stat().st_nlink != 1 or relay.digest(f) != digest for f in (source, path))):
+            raise ValueError("Stale preview")
+
+    bound()
+    snap = bridge.call(root)
+    row, action = _preview_control(snap["rows"])
+    if not any(r["kind"] == "Button" and r["name"] == "*" + name and not r["enabled"] for r in snap["rows"]):
+        raise ValueError("Unbound preview tab")
+    event.update(method="canvas_preview", predicted=ops)
+    for pattern in (None, _FILE_MENU, r"(?i)(?:save|保存)(?:\s+ctrl\+s)?"):
+        if pattern:
+            snap = bridge.call(root)
+            rows = [r for r in snap["rows"] if r["enabled"]]
+            if not any(r["kind"] in ("Button", "Text") and e.canvas_control(r["name"].lstrip("•● ")) == ops[0]
+                       for r in rows if r["name"].startswith(("•", "●"))):
+                raise ValueError("No matching edit in canvas history")
+            event["history_verified"] = True
+            hits = [r for r in rows if r["kind"] == "Button" and r["invoke"] and re.fullmatch(pattern, r["name"])]
+            if len(hits) != 1:
+                raise ValueError("Unclear canvas save command")
+            row, action = hits[0], "press"
+        bound()
+        bridge.call(root, f" {row['id']} {snap['signature']} {action}")
+        event["actions"].append(row["name"] or "trial preview control")
+        time.sleep(.13)
+    if relay.digest(source) != digest or not e.completed_save(proof.image_matches, source, path, ops):
+        raise ValueError("Unverified canvas result")
+    event.update(written=True, pixels_verified=True, save_verified=True)
+
+
 def propose(state, ops, history):
+    if _pending_preview(state, ops, history):
+        return True
     refresh = (len(history) == 1 and history[0].get("actions") == [] and history[0].get("after")
                and history[0].get("before") != history[0]["after"])
     if (history and not refresh) or not ops or any(op not in _EFFECTS for op in ops):
@@ -513,6 +598,8 @@ def edit(app, bridge, path, ops, event):
     original = relay.digest(source)
     aux = [w for w in e.present(proc) if w != root]
     if not aux and path.suffix.lower() == ".png":
+        if gui.GetWindowText(root).startswith("*" + name):
+            return _resume_preview(app, bridge, source, path, ops, event, original)
         if _native_edit(app, bridge, source, path, ops, event, original):
             return
         if "gray" not in ops and _inline_edit(app, bridge, source, path, ops, event, original):

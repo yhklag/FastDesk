@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+import threading
 
 import native
 import vision
@@ -46,15 +47,41 @@ def build(folder):
 
 class Bridge:
     def __init__(self, exe):
-        self.proc = subprocess.Popen(
-            [exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW
+        self.exe = exe
+        self.proc = self._start()
+
+    def _start(self):
+        return subprocess.Popen(
+            [self.exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW
         )
 
     def call(self, h, args=""):
         pid = win32process.GetWindowThreadProcessId(h)[1]
-        self.proc.stdin.write(f"{h} {pid}{args}\n".encode())
-        self.proc.stdin.flush()
-        result = json.loads(self.proc.stdout.readline())
+        if self.proc.poll() is not None:
+            self.proc = self._start()
+        proc = self.proc
+        # A stalled UIA provider can block even after its editor has exited.
+        # Cancel that bridge only. Never resend an action with unknown dispatch status.
+        expired = threading.Event()
+
+        def interrupt():
+            expired.set()
+            if proc.poll() is None:
+                proc.kill()
+
+        timer = threading.Timer(5, interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            proc.stdin.write(f"{h} {pid}{args}\n".encode())
+            proc.stdin.flush()
+            result = json.loads(proc.stdout.readline())
+        finally:
+            timer.cancel()
+            timer.join()
+            if expired.is_set():
+                proc.wait(timeout=1)
+                raise TimeoutError("UI Automation bridge deadline")
         if "error" in result:
             raise RuntimeError(result["error"])
         return result

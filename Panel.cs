@@ -73,12 +73,30 @@ class Panel {
         var c=e.Current;
         if (c.ProcessId!=pid || c.IsOffscreen || !c.IsEnabled || c.IsPassword)
             throw new InvalidOperationException("Stale control");
-        if (p[4]=="write" && (c.ControlType==ControlType.Edit || c.ControlType==ControlType.Document)) {
+        if ((p[4]=="document" || p[4]=="selectdoc") && c.ControlType==ControlType.Document) {
+            var pattern=(TextPattern)e.GetCurrentPattern(TextPattern.Pattern);
+            var range=pattern.DocumentRange;
+            string text=range.GetText(16385);
+            if (text.Length>16384) throw new InvalidOperationException("Document too large");
+            if (p[4]=="selectdoc") {
+                if (text!=Encoding.UTF8.GetString(Convert.FromBase64String(p[5])))
+                    throw new InvalidOperationException("Document changed");
+                e.SetFocus();
+                range.Select();
+                var selection=pattern.GetSelection();
+                if (selection.Length!=1 || selection[0].GetText(16385)!=text)
+                    throw new InvalidOperationException("Selection failed");
+            }
+            return new {text,focused=e.Current.HasKeyboardFocus};
+        } else if (p[4]=="write" && (c.ControlType==ControlType.Edit || c.ControlType==ControlType.Document)) {
             string s=Encoding.UTF8.GetString(Convert.FromBase64String(p[5]));
             var pattern=(ValuePattern)e.GetCurrentPattern(ValuePattern.Pattern);
             if (pattern.Current.IsReadOnly || s.Length>512) throw new InvalidOperationException("Not editable");
             pattern.SetValue(s);
         } else if (p[4]=="press" && c.ControlType==ControlType.Button) {
+            ((InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        } else if (p[4]=="preview" && c.ControlType==ControlType.Custom &&
+                   String.IsNullOrEmpty(c.Name) && c.IsKeyboardFocusable) {
             ((InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
         } else if (p[4]=="menu" && c.ControlType==ControlType.MenuItem) {
             ((InvokePattern)e.GetCurrentPattern(InvokePattern.Pattern)).Invoke();

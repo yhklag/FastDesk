@@ -24,6 +24,22 @@ def appearance(image):
     return image.convert("L").resize((12, 8)).tobytes().hex()
 
 
+def repeated_without_progress(history, views):
+    recent = history[-3:]
+    if len(recent) < 3 or len({str(e.get("actions")) for e in recent}) != 1:
+        return False
+    if any(e.get("ineffective") or e.get("unexpected") for e in recent):
+        return True
+    frames = [views.get(k, {}).get("frame_key")
+              for k in [recent[0].get("before")] + [e.get("after") for e in recent]]
+    # A third turn can legitimately reach the requested orientation.
+    if (all(frames) and len(set(frames)) == 4
+            and all(a.get("after") == b.get("before") for a, b in zip(recent, recent[1:]))
+            and recent[-1].get("visible") in ("partial", "target")):
+        return False
+    return True
+
+
 def menu_cycle(history, views):
     """Two identical returns to an unchanged editor, allowing fresh popup handles and OCR."""
     if len(history) < 4:

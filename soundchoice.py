@@ -23,11 +23,25 @@ _QUALITY = r"Качество|Quality|Bit depth|质量|位深"
 _DEPTH = r"24[ -]?(?:бит|bits?|位)"
 _AUDIO = re.compile(r"([\d ]+) (?:Гц|Hz) · (\d+) (?:бит|bits?) · (Стерео|Моно|Stereo|Mono) · \d+:\d\d:\d\d\.\d{3}", re.I)
 _COUNT = re.compile(r"([\d ]+) (?:сэмплов|samples)", re.I)
+_EFFECTS = r"Effects?|Effekte|效果"
+_REVERSE = r"Reverse(?: audio)?|Umkehren(?: \(rückwärts\))?|倒放"
+_RATE = re.compile(r"([\d,. ]+) Hz · (Stereo|Mono)", re.I)
+_TIME = re.compile(r"0:00[.,]000 / (\d+):(\d\d)[.,](\d{3})")
+
+
+def guarded(state):
+    """Identify direct wave documents with a menu bar, not clips in a project."""
+    labels = state.get("items", {}).values()
+    return bool(re.match(r"[^\\/]+\.wav\s+[–—-]\s+", state.get("title", ""), re.I)
+                and all(sum(bool(re.fullmatch(r"MenuItem (?:" + item + r") @\d+,\d+", s, re.I))
+                            for s in labels) == 1 for item in (_EFFECTS, "File|Datei|文件", "Edit|Bearbeiten|编辑")))
 
 
 def propose(state, ops, history):
     if history or state.get("view") != "editor" or len(ops) != 1 or ops[0] not in _OPS:
         return False
+    if ops == ["reverse"] and guarded(state):
+        return True
     items = state.get("items", {}).values()
     text = state.get("text", [])
     return (any(_AUDIO.fullmatch(s) for s in text) and any(_COUNT.fullmatch(s) for s in text)
@@ -73,6 +87,110 @@ def _option(rows, depth):
     return _one(choices, "ListItem", _DEPTH)
 
 
+def _matches_clock(rows, info):
+    words = [r["name"] for r in rows if r["kind"] == "Text"]
+    rates = [m for s in words if (m := _RATE.fullmatch(s))]
+    clocks = [m for s in words if (m := _TIME.fullmatch(s))]
+    if len(rates) != 1 or len(clocks) != 1:
+        return False
+    rate, layout = rates[0].groups()
+    minutes, seconds, millis = map(int, clocks[0].groups())
+    return (int(re.sub(r"\D", "", rate) or 0) == info["rate"]
+            and info["channels"] == (1 if layout.casefold() == "mono" else 2)
+            and abs((minutes * 60 + seconds) * 1000 + millis - info["frames"] * 1000 / info["rate"]) <= 1)
+
+
+def _invoke_effect(bridge, root, snap, current, clean, meta, event):
+    for attempt in range(3):
+        leaf = _one(snap["rows"], "MenuItem", _REVERSE)
+        if (not leaf["invoke"] or not current() or not gui.IsWindowEnabled(root)
+                or gui.GetWindowText(root) != clean):
+            raise ValueError("Unbound menu item")
+        try:
+            bridge.call(root, f" {leaf['id']} {snap['signature']} menu AA==")
+            event["actions"].append(leaf["name"])
+            return
+        except RuntimeError as exc:
+            # Panel compares signatures before Invoke. Never repeat an uncertain dispatch.
+            if str(exc) != "Changed element" or attempt == 2:
+                raise
+            time.sleep(.1)
+            snap = bridge.call(root)
+            if (not _matches_clock(snap["rows"], meta)
+                    or _one(snap["rows"], "MenuItem", _EFFECTS)["expandState"] != "Expanded"
+                    or _one(snap["rows"], "MenuItem", _REVERSE)["name"] != leaf["name"]):
+                raise ValueError("Changed effect context")
+            event["refreshed_menu"] = attempt + 1
+
+
+def _wave_menu(app, bridge, path, ops, event, meta, check):
+    """Invoke a live effect, verify the changed document and export only to a new private file."""
+    import ensemble as engine
+
+    name, proc, root = app
+    clean = gui.GetWindowText(root)
+    if (ops != ["reverse"] or not re.fullmatch(re.escape(name) + r"\s+[–—-]\s+.+", clean, re.I)
+            or not isinstance(proc.args, (list, tuple)) or len(proc.args) != 2 or proc.args[1] != path):
+        raise ValueError("Unbound wave document")
+
+    def current():
+        check()
+        if proc.poll() is not None or roam.pid(root) != proc.pid:
+            raise ValueError("Expired wave document")
+        wins = roam.handles(proc)
+        return wins[0] if wins else None
+
+    def document(dirty):
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            title = gui.GetWindowText(root)
+            if current() == root and (title in ("● " + clean, "* " + clean) if dirty else title == clean):
+                rows = bridge.call(root)["rows"]
+                if _matches_clock(rows, meta):
+                    return rows
+            time.sleep(.07)
+        raise ValueError("Missing wave edit receipt")
+
+    menu = _one(document(False), "MenuItem", _EFFECTS)
+    engine.point(proc, root, *engine.seek.center(root, menu))
+    event["actions"].append(menu["name"])
+    # UIA can surface the same menu inline or in a separate popup window.
+    for _ in range(10):
+        time.sleep(.06)
+        snap = bridge.call(root)
+        if _one(snap["rows"], "MenuItem", _EFFECTS)["expandState"] == "Expanded":
+            break
+    else:
+        raise ValueError("Missing effects menu")
+    _invoke_effect(bridge, root, snap, current, clean, meta, event)
+    document(True)
+    event.update(method="wave_menu", dirty_verified=True)
+    engine.keyboard(proc, root, "ctrl+s")
+    event["actions"].append("ctrl+s")
+    end = time.monotonic() + 4
+    while time.monotonic() < end:
+        popup = current()
+        if (popup and popup != root and gui.GetClassName(popup) == "#32770"
+                and gui.GetWindow(popup, 4) == root and not gui.IsWindowEnabled(root)
+                and re.fullmatch(r"Export(?:ieren)?|Save as|导出|另存为", gui.GetWindowText(popup), re.I)
+                and roam.file_edit(popup, roam.children(popup))):
+            break
+        time.sleep(.07)
+    else:
+        raise ValueError("No bound wave export picker")
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
+        dest = Path(folder) / name
+        if current() != popup or dest.exists() or dest.is_symlink():
+            raise ValueError("Changed wave export destination")
+        relay.dialog(proc, popup, dest, bridge, {"events": []})
+        document(False)
+        check()
+        if (dest.resolve() != dest or dest.stat().st_nlink != 1 or proof.audio_info(dest) != meta):
+            raise ValueError("Wrong wave export format")
+        dest.replace(path)
+        event.update(export_path_verified=True, save_verified=True)
+
+
 def edit(app, bridge, path, ops, event):
     """Verify each GUI operation and reduce only a confirmed high-precision WAV export."""
     import ensemble as engine
@@ -99,6 +217,9 @@ def edit(app, bridge, path, ops, event):
         if not windows:
             raise ValueError("Lost audio window")
         return windows[0]
+
+    if _matches_clock(bridge.call(root)["rows"], meta):
+        return _wave_menu(app, bridge, path, ops, event, meta, check)
 
     def tap(w, row):
         if active() != w:

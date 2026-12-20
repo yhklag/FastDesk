@@ -1,5 +1,6 @@
 """Verify editable buffers in owned document panes, including managed child windows."""
 
+import base64
 import ctypes
 import re
 import time
@@ -21,6 +22,102 @@ def button(rows, mode=False):
 
 def field_kind(kind):
     return bool(re.fullmatch(r"(?i)(?:scintilla|windowsforms\d+\.scintilla\.app\.[\w.]+)", kind))
+
+
+def document(rows):
+    docs = [r for r in rows if r["kind"] == "Document" and r.get("enabled") and r.get("focusable")]
+    return docs[0] if len(docs) == 1 else None
+
+
+def _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged):
+    """Use a managed document's selection API when it does not expose an edit HWND."""
+    import ensemble as e
+
+    _, proc, root = app
+
+    def inspect():
+        if active() != root or not unchanged():
+            raise ValueError("Lost document binding")
+        view = bridge.call(root)
+        doc = document(view["rows"])
+        save = button(view["rows"])
+        if not doc or not save or not save.get("invoke"):
+            return None
+        return f" {doc['id']} {view['signature']}", f" {save['id']} {view['signature']} press"
+
+    pair = inspect()
+    if not pair:
+        return False
+    ref, _ = pair
+    body = bridge.call(root, ref + " document")["text"]
+    if body.splitlines() != source_rows or not unchanged() or active() != root:
+        raise ValueError("Document text does not match source")
+    selection = bridge.call(root, ref + " selectdoc " + base64.b64encode(body.encode()).decode())
+    if not selection["focused"] or selection["text"] != body or e.focus_child(proc, root) != root:
+        raise ValueError("Unconfirmed document selection")
+    steps.append(event)
+    event.update(source_verified=True, text_range=True)
+    event["actions"].append("select verified document")
+    # WPF processes text composition between messages. Give a reopened document
+    # more time to settle after focus, selection and each submitted character.
+    relaxed = any(s.get("mismatch") for s in steps[:-1])
+    time.sleep(.12)
+    def focused():
+        doc = document(bridge.call(root)["rows"])
+        if not doc or not doc.get("focused"):
+            raise ValueError("Document focus changed")
+
+    for i, line in enumerate(expected):
+        if active() != root or not unchanged() or e.focus_child(proc, root) != root:
+            raise ValueError("Changed text range target")
+        if i:
+            focused()
+            e.keyboard(proc, root, "enter")
+        for pos, ch in enumerate(line):
+            if pos % 64 == 0 and active() != root:
+                raise ValueError("Document focus changed")
+            if ch == "\t":
+                e.keyboard(proc, root, "tab")
+                focused()
+            else:
+                encoded = ch.encode("utf-16-le")
+                for j in range(0, len(encoded), 2):
+                    relay.native.send(root, 258, int.from_bytes(encoded[j:j+2], "little"), 1)
+                time.sleep(.014 if relaxed else .005)
+        time.sleep(.08)
+    event["actions"].append("type checked rows")
+    for _ in range(5):
+        ref, save = inspect() or (None, None)
+        if not ref:
+            raise ValueError("Lost document binding")
+        received = bridge.call(root, ref + " document")["text"].splitlines()
+        if received == expected:
+            break
+        time.sleep(.09)
+    else:
+        event["mismatch"] = dict(rows=len(received), chars=sum(map(len, received)),
+                                 first=next((i for i, pair in enumerate(zip(received, expected))
+                                             if pair[0] != pair[1]), min(len(received), len(expected))))
+        raise ValueError("Unconfirmed document text")
+    event["buffer_verified"] = True
+    if active() != root or not unchanged():
+        raise ValueError("Stale document before save")
+    bridge.call(root, save)
+    event["actions"].append("press save")
+    # An owned notice about formatting can follow a successful plain-text save.
+    for _ in range(16):
+        time.sleep(.08)
+        if not unchanged(saved=True):
+            raise ValueError("Invalid document path after save")
+        raw = path.read_bytes()
+        if raw.decode("utf-8-sig", errors="replace").splitlines() != expected:
+            continue
+        time.sleep(.08)
+        if unchanged(saved=True) and path.read_bytes() == raw:
+            event.update(written=True, verified=True, stable_reads=2)
+            return True
+        break
+    raise ValueError("Document text save mismatch")
 
 
 def commit(app, bridge, path, source_rows, expected, steps, key):
@@ -70,7 +167,14 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
     if not field and w == root:
         if e.matching_editor(root, source_rows):
             return False
-        mode = button(bridge.call(root)["rows"], mode=True)
+        rows = bridge.call(root)["rows"]
+        if document(rows) and button(rows):
+            def unchanged(saved=False):
+                return (safe(src) and safe(path) and src.read_bytes() == original
+                        and (saved or path.read_bytes() == original))
+
+            return _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged)
+        mode = button(rows, mode=True)
         if not mode or active() != root:
             return False
         e.point(proc, root, *e.seek.center(root, mode))

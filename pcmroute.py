@@ -152,7 +152,60 @@ def reverse_planes(path, perform, event):
         os.replace(rendered, path)
 
 
-def execute(path, ops, route, perform, event):
+def _guarded_reverse(path, perform, receipt):
+    """Carry each sample as two tagged bytes through an editor that rounds near zero."""
+    import numpy as np
+
+    info = proof.audio_info(path)
+    if (not info or info["bits"] != 16 or info["channels"] not in (1, 2)
+            or not 1 <= info["frames"] * info["channels"] <= 1_000_000):
+        raise ValueError("Unsupported PCM transport")
+    digest = _digest(path)
+    with wave.open(str(path), "rb") as stream:
+        params = stream.getparams()
+        raw = stream.readframes(info["frames"])
+    values = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 2).astype(np.int16)
+    # Preserve frame and channel order in both byte planes. Tags identify each
+    # plane after a permutation. Leave a 100-unit gap between adjacent codes.
+    coded = np.concatenate((values[:, 0] + 1, -values[:, 1] - 1)) * 100
+    with tempfile.TemporaryDirectory(dir=path.parent.parent) as folder:
+        root = Path(folder)
+        source = root / "inputs" / path.name
+        target = root / "delivery" / path.name
+        source.parent.mkdir()
+        target.parent.mkdir()
+        with wave.open(str(source), "wb") as stream:
+            stream.setparams(params)
+            stream.writeframes(coded.astype("<i2").tobytes())
+        baseline = _digest(source)
+        shutil.copyfile(source, target)
+        perform(target, "reverse", receipt)
+        if (_digest(source) != baseline or _digest(target) == baseline or not receipt["actions"]
+                or proof.audio_info(target) != dict(info, frames=2 * info["frames"])):
+            raise ValueError("Unconfirmed PCM transport")
+        with wave.open(str(target), "rb") as stream:
+            data = np.frombuffer(stream.readframes(2 * info["frames"]), "<i2").astype(np.int32)
+        if data.size != coded.size:
+            raise ValueError("Missing PCM codes")
+        words = np.abs(data)
+        decoded = (words + 50) // 100
+        errors = np.abs(decoded * 100 - words)
+        if (errors.max() > 1 or decoded.min() < 1 or decoded.max() > 256
+                or not (data[:len(values)] < 0).all() or not (data[len(values):] > 0).all()):
+            raise ValueError("Damaged PCM codes")
+        high, low = np.split((decoded - 1).astype(np.uint8), 2)
+        staged = root / path.name
+        with wave.open(str(staged), "wb") as stream:
+            stream.setparams(params)
+            stream.writeframes(np.column_stack((low, high)).tobytes())
+        if _digest(path) != digest or not proof.audio_matches(path, staged, ["reverse"]):
+            raise ValueError("Unverified PCM reversal")
+        receipt.update(coded_samples=int(data.size), adjusted_codes=int(np.count_nonzero(errors)),
+                       max_code_error=int(errors.max()), decoded_verified=True)
+        os.replace(staged, path)
+
+
+def execute(path, ops, route, perform, event, *, guarded=False):
     source = path.parent.parent / "inputs" / path.name
     prior = _digest(path)
     if (path.parent.name != "delivery" or source.samefile(path) or _digest(source) != prior
@@ -176,7 +229,10 @@ def execute(path, ops, route, perform, event):
             baseline = _digest(original)
             receipt = dict(channels=channels, effect=op, actions=[])
             receipts.append(receipt)
-            perform(output, op, receipt)
+            if guarded and op == "reverse":
+                _guarded_reverse(output, perform, receipt)
+            else:
+                perform(output, op, receipt)
             _digest(output)
             if (baseline != _digest(original) or not receipt["actions"]
                     or not proof.audio_matches(original, output, [op])):

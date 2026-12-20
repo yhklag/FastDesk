@@ -31,7 +31,8 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_chec
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
-              "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only"}
+              "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
+              "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route"}
 
 
 def _count(counts, key):
@@ -98,6 +99,10 @@ def _record(memory, trace, lesson):
             if attempt.get("error"):
                 cause = failure_cause(attempt["error"])
                 _count(counts, cause)
+                if attempt["error"] == "Missing runtime dependency at startup":
+                    _count(counts, "runtime_missing")
+                if str(attempt["error"]).startswith("Editor deadline"):
+                    _count(counts, "editor_deadline")
                 if attempt.get("import", {}).get("method") == "no unique open control":
                     _count(counts, "missing_picker")
                 if cause == "binding" and attempt.get("import", {}).get("path_verified"):
@@ -126,10 +131,26 @@ def _record(memory, trace, lesson):
         written = final and any(e.get("written") and not e.get("reset_copy") for e in events[start:])
         check = trace.get("checks", {}).get(name, {}).get("ok")
         exhausted = final and trace.get("errors", {}).get(name) == "Step budget exhausted"
+        # An intermediate result is a lead for the next attempt, not a successful write.
+        if not (written and check is True):
+            first = next((r["id"] for r in attempts if r.get("bound") and r["name"] == name), None)
+            segment = []
+            owner = first
+            for e in events:
+                owner = e.get("editor") or owner
+                if owner == app:
+                    segment.append(e)
+            if any(e.get("visible") == "target" and e.get("before") != e.get("after")
+                   and e.get("after") and not e.get("ineffective") for e in segment):
+                _count(counts, "target_preview")
+            if any(e.get("text_range") and e.get("source_verified") for e in segment):
+                _count(counts, "text_range")
         if (name, app) in failures or (written and check is False) or exhausted:
             counts["failed"] += 1
             reason = failures.get((name, app), "step budget" if exhausted else "readback")
             _count(counts, failure_cause(reason))
+            if "deadline" in reason:
+                _count(counts, "editor_deadline")
             if "Repeated menu path" in reason:
                 _count(counts, "menu_cycle")
             for e in events[begin:]:
@@ -143,6 +164,13 @@ def _record(memory, trace, lesson):
                     break
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            if any(e.get("text_range") and e.get("buffer_verified") for e in events[start:]):
+                _count(counts, "text_range")
+            if any(e.get("method") == "canvas_preview" and e.get("history_verified") and e.get("pixels_verified")
+                   for e in events[start:]):
+                _count(counts, "canvas_preview")
+            if any(e.get("matched") == "pcm_route" and e.get("samples_verified") for e in events[start:]):
+                _count(counts, "audio_route")
             for method, proof in (("document_buffer", "buffer_verified"), ("canvas_panel", "pixels_verified"),
                                   ("clip render", "samples_verified")):
                 if any(e.get("method") == method and e.get(proof) and e.get("written") for e in events[start:]):
