@@ -1383,7 +1383,19 @@ def _document_observed(rows, source, choices):
     return all(b and b.get("invoke") and ("Button", b["name"].strip()) in visible for b in controls)
 
 
-def screen(app, bridge, out, idx, cache, verified_source=None):
+def _canvas_observed(app, out, ops, source_digest, title):
+    name, proc, root = app
+    path = out / "delivery" / name
+    source = out / "inputs" / name
+    try:
+        return (canvascommand.offered(app, path, ops) and not path.samefile(source)
+                and canvascommand._digest(path) == source_digest == canvascommand._digest(source)
+                and present(proc) == [root] and gui.GetWindowText(root) == title)
+    except (ValueError, OSError, gui.error):
+        return False
+
+
+def screen(app, bridge, out, idx, cache, verified_source=None, *, canvas_digest=None):
     n, p, base = app
     h = target(p, base)
     notice = dismiss_notice(p, base, h, bridge)
@@ -1493,7 +1505,10 @@ def screen(app, bridge, out, idx, cache, verified_source=None):
                     and (not re.search(r"[A-Za-z]:[\\/]|\\\\", title) or bound_copy(title, out / "delivery" / n))
                     and _document_observed(rows, verified_source, choices) and not lattice(im)
                     and present(p) == [base] and gui.GetWindowText(base) == title)
-    if not observed and not audio_menu and (dialog or blocks or len(choices) < 15):
+    native = bool(canvas_digest and not idx and not notice and not dialog and not blocks
+                  and im.getcolors(4) is None
+                  and _canvas_observed(app, out, cache.get(("expected", n)), canvas_digest, title))
+    if not observed and not native and not audio_menu and (dialog or blocks or len(choices) < 15):
         skey = hashlib.sha256(strip.tobytes()).digest()
         if skey not in cache:
             cache[skey] = ocr(strip)
@@ -1534,7 +1549,7 @@ def screen(app, bridge, out, idx, cache, verified_source=None):
                 add(label, x, y, "ocr")
     reading = []
     if (
-        not observed and not dialog and not audio_menu
+        not observed and not native and not dialog and not audio_menu
         and len(headers) < 5
         and not any(v.startswith("region") for v, x, y, k, z in choices.values())
     ):
@@ -1568,6 +1583,8 @@ def screen(app, bridge, out, idx, cache, verified_source=None):
     )
     if observed:
         data["verified_document"] = True
+    if native:
+        data["native_observation"] = True
     if notice:
         data["dismissed_notice"] = notice
     if not dialog and Path(n).suffix.lower() == ".wav" and soundaction.single_clip(rows, out / "delivery" / n):
@@ -4979,7 +4996,7 @@ def run(tmp, x, port):
                     return boot(n, depth=depth + 1)
             raise ValueError(last)
 
-        def retire(n, probe=None):
+        def retire(n, probe=None, *, restore=True):
             a = probe or apps.pop(n, None)
             if a:
                 _, p, h = a
@@ -5001,6 +5018,8 @@ def run(tmp, x, port):
                 or hashlib.sha256(original.read_bytes()).digest() != prior[n]
             ):
                 raise ValueError("Cannot restore this copy")
+            if not restore:
+                return
             working_digest[n] = prior[n]
             if hashlib.sha256(path.read_bytes()).digest() != prior[n]:
                 shutil.copyfile(original, path)
@@ -5281,18 +5300,23 @@ def run(tmp, x, port):
                         hwnd = load_window(child, path.name, bridge, src, delivery=path, probe=item)
                         item.update(bound=True, window_class=gui.GetClassName(hwnd))
                         app = (path.name, child, hwnd)
-                        def inspect():
+                        def inspect(digest=None):
                             return screen(app, bridge, root, 0, {path.name: root / key / "local",
-                                                                 ("expected", path.name): ops})
-                        snapshot = inspect()
+                                                                 ("expected", path.name): ops}, canvas_digest=digest)
+                        snapshot = inspect(initial)
                         state = snapshot[3]
                         if carrier:
                             item.update(carrier=path.name, representation="pcm_byte_planes")
                             receipt["window"] = path.name
                         if canvascommand.offered(app, path, ops):
                             receipt.update(helper=key, before=state["key"], window=path.name)
+                            receipt["observation"] = dict(frame=state["frame_key"], controls=len(state["items"]),
+                                                          visible=state.get("capability", {}).get("visible"),
+                                                          skipped_ocr=bool(state.get("native_observation")))
                             canvascommand.edit(app, bridge, path, ops, receipt)
                             return
+                        if state.get("native_observation"):
+                            snapshot = inspect()
                         snapshot = menuview.observe_canvas(app, snapshot, src, ops, item["signals"], inspect, item)
                         state = snapshot[3]
                         if toolbar.route(state, ops):
@@ -5518,21 +5542,21 @@ def run(tmp, x, port):
             try:
                 directory = Path(tempfile.mkdtemp(dir=tmp))
                 png = pcmroute.stage_raster(work / n, directory, ops[0])
+                receipt["source_digest"] = relay.digest(png)
                 route_raster(png, ["half"], receipt, carrier=n)
-                if receipt.get("pixels_verified") and "saved_digest" not in receipt:
+                if receipt.get("method") != "native_canvas" and receipt.get("pixels_verified") and "saved_digest" not in receipt:
                     receipt["saved_digest"] = relay.digest(png)
-                event = dict(window=n, matched="pcm_raster", actions=receipt["actions"], raster=receipt)
-                try:
-                    pcmroute.finish_raster(work / n, png, event, ops[0])
-                except PermissionError as err:
-                    # Only release the private reader of this unchanged delivery copy.
-                    if (n not in apps or not err.filename2 or Path(err.filename2) != work / n
-                            or changed(work / n, prior[n]) or roam.pid(apps[n][2]) != apps[n][1].pid):
-                        raise
-                    retire(n)
+                event = dict(window=n, matched="pcm_raster", actions=receipt["actions"].copy(), raster=receipt,
+                             audio_source_digest=prior[n].hex())
+
+                def release_reader():
+                    # Close only the private reader. Never restore a drifted file to make a retry pass.
+                    if n not in apps or roam.pid(apps[n][2]) != apps[n][1].pid:
+                        raise ValueError("Unbound audio reader")
+                    retire(n, restore=False)
                     save(n, None)
-                    event["released_reader"] = True
-                    pcmroute.finish_raster(work / n, png, event, ops[0])
+
+                pcmroute.finish_raster(work / n, png, event, ops[0], release_reader=release_reader)
                 selected[n] = receipt["helper"]
                 log["versions"][selected[n]] = pool[selected[n]]["version"]
                 log["steps"][n].append(event)

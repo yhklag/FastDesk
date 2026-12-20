@@ -50,6 +50,135 @@ class AudioImportTests(unittest.TestCase):
             send.assert_called_once_with(7, self.wav)
         self.assertFalse(probe["import"].get("path_verified"))
 
+    def _saved_raster(self):
+        png = pcmroute.stage_raster(self.wav, self.directory / "work")
+        original = pcmroute._digest(png).hex()
+        with Image.open(png) as image:
+            image.transpose(Image.Transpose.ROTATE_180).save(png)
+        receipt = dict(actions=["Half", "Save"], helper="editor", window=png.name, pixels_verified=True,
+                       source_digest=original, saved_digest=pcmroute._digest(png).hex(), method="native_canvas",
+                       source_verified=True, predicted=["half"], observed=["half"], written=True,
+                       save_verified=True, stable_reads=2)
+        return png, dict(actions=receipt["actions"].copy(), window=self.wav.name, matched="pcm_raster",
+                         audio_source_digest=pcmroute._digest(self.source).hex(), raster=receipt)
+
+    def test_identical_pixels_cannot_replace_recorded_save(self):
+        from PIL.PngImagePlugin import PngInfo
+
+        png, event = self._saved_raster()
+        info = PngInfo()
+        info.add_text("note", "later save")
+        with Image.open(png) as image:
+            newer = image.copy()
+        newer.save(png, pnginfo=info)
+        self.assertTrue(proof.image_matches(png.parent.parent / "inputs" / png.name, png, ["half"]))
+        self.assertNotEqual(event["raster"]["saved_digest"], pcmroute._digest(png).hex())
+        with self.assertRaises(ValueError):
+            pcmroute.finish_raster(self.wav, png, event)
+        self.assertEqual(self.wav.read_bytes(), self.source.read_bytes())
+        self.assertNotIn("written", event)
+
+    def test_wrong_sample_after_proof_is_never_installed(self):
+        png, event = self._saved_raster()
+        verify = proof.audio_matches
+
+        def drift(src, candidate, ops):
+            valid = verify(src, candidate, ops)
+            self.assertTrue(valid)
+            changed = bytearray(candidate.read_bytes())
+            changed[-1] ^= 1
+            candidate.write_bytes(changed)
+            return valid
+
+        with patch.object(proof, "audio_matches", drift), self.assertRaises(ValueError):
+            pcmroute.finish_raster(self.wav, png, event)
+        self.assertEqual(self.wav.read_bytes(), self.source.read_bytes())
+        self.assertNotIn("written", event)
+
+    def test_reject_source_change_during_proof(self):
+        png, event = self._saved_raster()
+        source = png.parent.parent / "inputs" / png.name
+        verify = proof.audio_matches
+
+        def drift(*args):
+            valid = verify(*args)
+            source.write_bytes(source.read_bytes() + b"!")
+            return valid
+
+        with patch.object(proof, "audio_matches", drift), self.assertRaises(ValueError):
+            pcmroute.finish_raster(self.wav, png, event)
+        self.assertEqual(self.wav.read_bytes(), self.source.read_bytes())
+
+    def test_success_needs_destination_readback(self):
+        png, event = self._saved_raster()
+        with patch.object(pcmroute.os, "replace", return_value=None), self.assertRaises(ValueError):
+            pcmroute.finish_raster(self.wav, png, event)
+        self.assertNotIn("written", event)
+
+    def test_reject_incomplete_or_conflicting_receipts(self):
+        png, event = self._saved_raster()
+        for change in (dict(helper=""), dict(actions=[]), dict(window="wrong"), dict(saved_digest=None),
+                       dict(source_digest="changed"), dict(pixels_verified=False), dict(predicted=["cw"]),
+                       dict(observed=[]), dict(stable_reads=1), dict(save_verified=False), dict(error="lost")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pcmroute.finish_raster(self.wav, png, dict(event, raster=dict(event["raster"], **change)))
+        for change in (dict(window="other.wav"), dict(audio_source_digest="new"), dict(raster=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pcmroute.finish_raster(self.wav, png, dict(event, **change))
+        self.assertEqual(self.wav.read_bytes(), self.source.read_bytes())
+
+    def test_locked_reader_retries_proven_candidate_once(self):
+        png, event = self._saved_raster()
+        replace = pcmroute.os.replace
+        attempts = []
+        release = Mock()
+
+        def locked(candidate, path):
+            attempts.append(candidate)
+            if len(attempts) == 1:
+                raise PermissionError(13, "busy", str(candidate), None, str(path))
+            replace(candidate, path)
+
+        with patch.object(pcmroute.os, "replace", locked), patch.object(
+                proof, "audio_matches", wraps=proof.audio_matches) as verify:
+            pcmroute.finish_raster(self.wav, png, event, release_reader=release)
+            verify.assert_called_once()
+        self.assertEqual(attempts, [attempts[0]] * 2)
+        release.assert_called_once()
+        self.assertEqual(event["saved_audio_digest"], pcmroute._digest(self.wav).hex())
+        self.assertTrue(event["released_reader"])
+
+    def test_no_retry_if_reader_changes_stage_or_error_is_unrelated(self):
+        png, event = self._saved_raster()
+        for target in (self.source, self.wav):
+            release = Mock(side_effect=lambda: png.write_bytes(png.read_bytes() + b"!"))
+            error = PermissionError(13, "busy", "candidate", None, str(target))
+            with patch.object(pcmroute.os, "replace", side_effect=error) as replace, self.assertRaises(
+                    ValueError if target == self.wav else PermissionError):
+                pcmroute.finish_raster(self.wav, png, event, release_reader=release)
+            replace.assert_called_once()
+            self.assertEqual(release.call_count, int(target == self.wav))
+            self.assertNotIn("written", event)
+        self.assertEqual(self.wav.read_bytes(), self.source.read_bytes())
+
+    def test_single_wrong_sample_at_block_edges_fails(self):
+        data = bytes(range(256)) * 257
+        for op in ("reverse", "swap"):
+            for size in (16383, 16384, 16385):
+                for path in self.wav, self.source:
+                    with wave.open(str(path), "wb") as f:
+                        f.setparams((2, 2, 44100, 0, "NONE", ""))
+                        f.writeframes(data[:size * 4])
+                png = pcmroute.stage_raster(self.wav, self.directory / f"{op}-{size}", op)
+                with Image.open(png) as image:
+                    image.transpose(Image.Transpose.ROTATE_180).save(png)
+                pcmroute.finish_raster(self.wav, png, dict(actions=["Save"]), op)
+                self.assertTrue(proof.audio_matches(self.source, self.wav, [op]))
+                wrong = bytearray(self.wav.read_bytes())
+                wrong[-1] ^= 1
+                self.wav.write_bytes(wrong)
+                self.assertFalse(proof.audio_matches(self.source, self.wav, [op]))
+
     def test_channel_order_and_all_byte_values(self):
         for channels in (1, 2):
             with self.subTest(channels=channels):

@@ -117,7 +117,7 @@ def edit(app, bridge, path, ops, event):
             event["preview_verified"] = True
         if relay.digest(path) != original:
             if not remaining and proof.image_matches(src, path, ops):
-                event["written"] = True
+                event.update(written=True, pixels_verified=True, save_verified=True, saved_digest=relay.digest(path))
                 return
             raise ValueError("Unexpected change before save")
         buttons = [r for r in bridge.call(root)["rows"] if r["kind"] == "Button" and r["enabled"]
@@ -141,6 +141,7 @@ def edit(app, bridge, path, ops, event):
             event["written"] = engine.completed_save(proof.image_matches, src, path, ops)
             if not event["written"]:
                 raise ValueError("Menu save failed pixel readback")
+            event.update(pixels_verified=True, save_verified=True, saved_digest=relay.digest(path))
             return
         applied.append(op)
         time.sleep(.18)

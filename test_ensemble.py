@@ -26,6 +26,34 @@ class InitialObservationTests(unittest.TestCase):
         self.choices = {i: (r["name"], i * 20, 15, r["kind"], None) for i, r in enumerate(self.rows) if i}
         self.lines = ["One", "Two"]
 
+    def test_fast_canvas_needs_original_copy_menu_and_stable_owner(self):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        name = "source.png"
+        for folder in ("inputs", "delivery"):
+            (out / folder).mkdir()
+            self.image.save(out / folder / name)
+        digest = ensemble.relay.digest(out / "inputs" / name)
+        args = ((name, self.proc, 11), out, ["half"], digest, "Title")
+        with (patch.object(ensemble.canvascommand, "offered", return_value=True) as menu,
+              patch.object(ensemble, "present", return_value=[11]) as windows,
+              patch.object(ensemble.gui, "GetWindowText", return_value="Title") as title):
+            self.assertTrue(ensemble._canvas_observed(*args))
+            menu.return_value = False
+            self.assertFalse(ensemble._canvas_observed(*args))
+            menu.return_value = True
+            windows.return_value = [11, 12]
+            self.assertFalse(ensemble._canvas_observed(*args))
+            windows.return_value = [11]
+            title.return_value = "Other"
+            self.assertFalse(ensemble._canvas_observed(*args))
+            title.return_value = "Title"
+            for folder in ("delivery", "inputs"):
+                path = out / folder / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"!")
+                self.assertFalse(ensemble._canvas_observed(*args))
+                path.write_bytes(original)
+
     def test_document_needs_unique_active_buffer_and_visible_controls(self):
         ready = ensemble._document_observed
         self.assertTrue(ready(self.rows, self.lines, self.choices))

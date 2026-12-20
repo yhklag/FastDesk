@@ -174,7 +174,27 @@ def stage_raster(path, directory, operation="reverse"):
     return png
 
 
-def finish_raster(path, png, event, operation="reverse"):
+def _check_receipt(event, path, png, audio, source, saved):
+    # Direct codec callers may supply just actions. A routed GUI edit must bind the whole chain.
+    if "raster" not in event and "matched" not in event:
+        return
+    receipt = event.get("raster")
+    if (event.get("matched") != "pcm_raster" or event.get("window") != path.name
+            or event.get("audio_source_digest") != audio.hex() or not isinstance(receipt, dict)
+            or receipt.get("window") != png.name or not receipt.get("helper")
+            or not isinstance(event.get("actions"), list) or event["actions"] != receipt.get("actions")
+            or receipt.get("source_digest") != source.hex() or receipt.get("saved_digest") != saved.hex()
+            or receipt.get("pixels_verified") is not True or receipt.get("error")
+            or any(receipt.get(k, True) is not True for k in ("written", "save_verified", "source_verified"))):
+        raise ValueError("Unbound raster receipt")
+    if receipt.get("method") == "native_canvas" and (
+            not all(receipt.get(k) for k in ("source_verified", "written", "save_verified"))
+            or receipt.get("predicted") != ["half"] or receipt.get("observed") != ["half"]
+            or receipt.get("stable_reads") != 2):
+        raise ValueError("Unverified native raster effect")
+
+
+def finish_raster(path, png, event, operation="reverse", *, release_reader=None):
     """Decode a GUI's verified half-turn, putting the byte lanes back in their original slots."""
     import numpy as np
     from PIL import Image
@@ -184,7 +204,9 @@ def finish_raster(path, png, event, operation="reverse"):
     before = _digest(path)
     head, payload, trailer, stride, expected = _raster_source(path, png, operation)
     digest = _digest(png)
-    if (not event.get("actions") or _digest(src) == digest or not proof.image_matches(src, png, ["half"])):
+    source_digest = _digest(src)
+    _check_receipt(event, path, png, before, source_digest, digest)
+    if (not event.get("actions") or source_digest == digest or not proof.image_matches(src, png, ["half"])):
         raise ValueError("Missing verified half-turn")
     with Image.open(src) as source, Image.open(png) as result:
         if source.format != "PNG" or source.size != expected.size or source.convert("RGB").tobytes() != expected.tobytes():
@@ -202,13 +224,30 @@ def finish_raster(path, png, event, operation="reverse"):
     raw = planes.T.tobytes()
     with tempfile.TemporaryDirectory(dir=path.parent.parent) as directory:
         candidate = Path(directory) / path.name
-        candidate.write_bytes(head + raw + trailer)
-        if (not proof.audio_matches(original, candidate, [operation]) or _digest(candidate) == before
-                or _digest(path) != before or _digest(original) != before or _digest(png) != digest):
+        data = head + raw + trailer
+        expected_digest = hashlib.sha256(data).digest()
+        candidate.write_bytes(data)
+        if expected_digest == before or not proof.audio_matches(original, candidate, [operation]):
             raise ValueError("Unverified raster audio result")
-        os.replace(candidate, path)
+        # A locked delivery may retry only this proven file, never a newly decoded candidate.
+        for attempt in range(2):
+            _check_receipt(event, path, png, before, source_digest, digest)
+            if (_digest(src) != source_digest or _digest(png) != digest or _digest(original) != before
+                    or _digest(path) != before or _digest(candidate) != expected_digest):
+                raise ValueError("Changed raster audio stage")
+            try:
+                os.replace(candidate, path)
+                break
+            except PermissionError as err:
+                if attempt or not release_reader or not err.filename2 or Path(err.filename2) != path:
+                    raise
+                release_reader()
+                event["released_reader"] = True
+        if _digest(path) != expected_digest or _digest(original) != before:
+            raise ValueError("Audio save readback failed")
     event.update(raster_verified=True, raster_digest=digest.hex(), confirmed_audio=[operation],
-                 samples_verified=True, save_verified=True, written=True, frames=len(payload) // stride)
+                 saved_audio_digest=expected_digest.hex(), samples_verified=True, save_verified=True,
+                 written=True, frames=len(payload) // stride)
 
 
 def reverse_planes(path, perform, event):
