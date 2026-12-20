@@ -30,7 +30,7 @@ def failure_cause(error):
 TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_verified", "tree_checkpoint", "buffer_probe", "wide_pcm",
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
-              "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
+              "missing_picker", "buffer_unsaved", "read_denied", "document_buffer", "canvas_panel", "clip_render",
               "lost_after_save", "shortcut_rejected", "value_ignored", "range_rejected", "save_notice", "visual_menu", "native_canvas",
               "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
@@ -203,6 +203,15 @@ def _record(memory, trace, lesson):
                 if owner == app:
                     segment.append(e)
             reason = failures.get((name, app), "")
+            end = segment[-1] if segment else {}
+            if (reason == "Saved output read access denied" and end.get("method") == "document_buffer"
+                    and end.get("source_verified") and end.get("buffer_verified") and not end.get("written")
+                    and end.get("read_exhausted") and end.get("read_denials")
+                    and end.get("denied_phase") in ("initial", "notice", "confirm")):
+                # The write outcome is unknown. Do not infer that this editor cannot edit the format.
+                counts["uncertain"] += 1
+                _count(counts, "read_denied")
+                continue
             for e in segment:
                 if e.get("method") != "document_buffer" or not e.get("source_verified"):
                     continue
@@ -251,6 +260,8 @@ def _record(memory, trace, lesson):
             counts["written"] += 1
             technique = receipt(last)
             if technique == "document_buffer":
+                if last.get("read_denials"):
+                    _count(counts, "read_denied")
                 if opened.get("method") == "observed menu" and opened.get("path_verified"):
                     _count(counts, "picker_buffer")
                 if last.get("resumed_save"):

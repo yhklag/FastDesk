@@ -193,6 +193,48 @@ def _range_entry(app, bridge, view, field, body, event, active, unchanged):
     return True
 
 
+def _verify_saved(path, expected, event, bound, *, confirm=None, resume=None, original=None):
+    """Retry only delivery reads. Any denial invalidates the current pair of samples."""
+    class Blocked(Exception):
+        pass
+
+    limit = 10 if "read_denied" in event.get("learned_recovery", ()) else 5
+
+    def sample(phase):
+        if not bound():
+            raise ValueError("Unbound save result")
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            count = event.get("read_denials", 0) + 1
+            event.update(read_denials=count, denied_phase=phase)
+            if count >= limit:
+                event["read_exhausted"] = True
+                raise ValueError("Saved output read access denied") from None
+            raise Blocked from None
+
+    for _ in range(16):
+        time.sleep(.08)
+        try:
+            raw = sample("initial")
+            try:
+                if raw == original or raw.decode("utf-8-sig").splitlines() != expected:
+                    continue
+            except UnicodeDecodeError:
+                # The writer may have flushed only part of a multibyte character.
+                continue
+            time.sleep(.08)
+            if resume and not event.get("resumed_save"):
+                resume(lambda: sample("notice") == raw)
+            if (confirm and not confirm()) or sample("confirm") != raw:
+                break
+            event.update(written=True, verified=True, stable_reads=2)
+            return True
+        except Blocked:
+            continue
+    raise ValueError("Document saved content mismatch")
+
+
 def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged):
     """Use a verified selection when available, otherwise the bound UIA value operation."""
     import ensemble as e
@@ -241,24 +283,8 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
         e.guarded_input(app, ["ctrl+s"], event)
     else:
         event["actions"].append(event["commands"][-1][1])
-    for _ in range(16):
-        time.sleep(.08)
-        if not unchanged(saved=True):
-            raise ValueError("Invalid document path after save")
-        raw = path.read_bytes()
-        if raw.decode("utf-8-sig").splitlines() != expected:
-            continue
-        time.sleep(.08)
-
-        def stable():
-            return unchanged(saved=True) and path.read_bytes() == raw
-
-        _resume_saved(app, bridge, event, stable)
-        if verified() and stable():
-            event.update(written=True, verified=True, stable_reads=2)
-            return True
-        break
-    raise ValueError("Value save mismatch")
+    return _verify_saved(path, expected, event, lambda: unchanged(saved=True), confirm=verified,
+                         resume=lambda stable: _resume_saved(app, bridge, event, stable))
 
 
 def _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged):
@@ -336,20 +362,13 @@ def _text_range(app, bridge, path, source_rows, expected, steps, event, active, 
         raise ValueError("Stale document before save")
     bridge.call(root, save)
     event["actions"].append("press save")
+
     # An owned notice about formatting can follow a successful plain-text save.
-    for _ in range(16):
-        time.sleep(.08)
-        if not unchanged(saved=True):
-            raise ValueError("Invalid document path after save")
-        raw = path.read_bytes()
-        if raw.decode("utf-8-sig", errors="replace").splitlines() != expected:
-            continue
-        time.sleep(.08)
-        if unchanged(saved=True) and path.read_bytes() == raw:
-            event.update(written=True, verified=True, stable_reads=2)
-            return True
-        break
-    raise ValueError("Document text save mismatch")
+    def bound():
+        return (unchanged(saved=True) and proc.poll() is None and gui.IsWindow(root)
+                and roam.pid(root) == proc.pid and (not gui.IsWindowEnabled(root) or active() == root))
+
+    return _verify_saved(path, expected, event, bound)
 
 
 def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, strategies=()):
@@ -482,16 +501,8 @@ def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, st
             e.guarded_input(app, ["ctrl+s"], event)
     else:
         raise ValueError("No verified save control on document owner")
-    for _ in range(16):
-        time.sleep(.08)
-        if not safe(path) or active() != w:
-            raise ValueError("Unbound save result")
-        raw = path.read_bytes()
-        if raw == original or raw.decode("utf-8-sig", errors="replace").splitlines() != expected:
-            continue
-        time.sleep(.08)
-        if read() == expected and path.read_bytes() == raw:
-            event.update(verified=True, written=True, stable_reads=2)
-            return True
-        break
-    raise ValueError("Buffer saved content mismatch")
+
+    def bound():
+        return safe(path) and safe(src) and src.read_bytes() == original and active() == w
+
+    return _verify_saved(path, expected, event, bound, confirm=lambda: read() == expected, original=original)

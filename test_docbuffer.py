@@ -1,11 +1,140 @@
 """Check ambiguous controls, evidence attribution and release-local retries."""
 
 import unittest
+from unittest.mock import Mock, patch
 
 import docbuffer
 import ensemble
 import skillstore
 import trialedit
+
+
+class ReadbackTests(unittest.TestCase):
+    def setUp(self):
+        clock = patch.object(docbuffer.time, "sleep")
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.event = dict(method="document_buffer", source_verified=True, buffer_verified=True)
+        self.path = Mock()
+        self.block = PermissionError("private file name")
+        self.content = b"one\ntwo\n"
+
+    def check_disk(self, *reads, bound=lambda: True, **kwargs):
+        self.path.read_bytes.side_effect = reads
+        return docbuffer._verify_saved(self.path, ["one", "two"], self.event, bound, **kwargs)
+
+    def test_interrupted_read_needs_a_new_stable_pair(self):
+        for phase, prefix in (("initial", []), ("confirm", [self.content])):
+            with self.subTest(phase=phase):
+                self.event.clear()
+                self.path.reset_mock()
+                self.assertTrue(self.check_disk(*prefix, self.block, self.content, self.content))
+                self.assertEqual(self.event["denied_phase"], phase)
+                self.assertEqual(self.event["read_denials"], 1)
+                self.assertEqual(self.event["stable_reads"], 2)
+                self.assertEqual(self.path.read_bytes.call_count, len(prefix) + 3)
+                self.assertNotIn("private", str(self.event))
+
+    def test_partial_utf8_does_not_count_as_a_stable_read(self):
+        self.assertTrue(self.check_disk(b"one\n\xe6", self.content, self.content))
+        self.assertEqual(self.path.read_bytes.call_count, 3)
+
+    def test_acknowledged_notice_is_not_replayed(self):
+        def acknowledge(stable):
+            self.assertTrue(stable())
+            self.event["resumed_save"] = True
+        notice = Mock(side_effect=acknowledge)
+        data = self.content
+        self.assertTrue(self.check_disk(data, data, self.block, data, data, resume=notice))
+        notice.assert_called_once()
+
+    def test_notice_requires_fresh_evidence_after_denial(self):
+        confirmed = []
+        def acknowledge(stable):
+            if stable():
+                confirmed.append(True)
+        data = self.content
+        self.assertTrue(self.check_disk(data, self.block, data, data, data, resume=acknowledge))
+        self.assertEqual(confirmed, [True])
+        self.assertEqual(self.event["denied_phase"], "notice")
+
+    def test_invalid_binding_after_denial_prevents_read(self):
+        guard = Mock(side_effect=[True, False])
+        with self.assertRaises(ValueError):
+            self.check_disk(self.block, self.content, self.content, bound=guard)
+        self.assertEqual(self.path.read_bytes.call_count, 1)
+        self.assertNotIn("written", self.event)
+
+    def test_source_denial_is_not_a_destination_retry(self):
+        with self.assertRaises(PermissionError):
+            self.check_disk(self.content, bound=Mock(side_effect=self.block))
+        self.path.read_bytes.assert_not_called()
+        self.assertNotIn("read_denials", self.event)
+
+    def test_changed_payload_or_lost_control_is_not_recovered(self):
+        data = self.content
+        for second, valid in ((data.replace(b"\n", b"\r\n"), True), (data, False)):
+            with self.assertRaises(ValueError):
+                self.check_disk(data, self.block, data, second, confirm=lambda: valid)
+            self.assertNotIn("written", self.event)
+
+    def test_save_mismatch_remains_recognizable_to_learning(self):
+        with self.assertRaisesRegex(ValueError, "saved content mismatch"):
+            self.check_disk(*([b"old"] * 16))
+        self.assertNotIn("written", self.event)
+
+    def test_denial_budget_is_bounded_and_specific(self):
+        with self.assertRaisesRegex(ValueError, "^Saved output read access denied$"):
+            self.check_disk(*([self.block] * 16))
+        self.assertEqual(self.path.read_bytes.call_count, 5)
+        self.assertTrue(self.event["read_exhausted"])
+        self.assertNotIn("written", self.event)
+        self.event = dict(learned_recovery=["read_denied"])
+        self.assertTrue(self.check_disk(*([self.block] * 5), self.content, self.content))
+        self.event = dict(learned_recovery=["read_denied"])
+        self.path.reset_mock()
+        with self.assertRaises(ValueError):
+            self.check_disk(*([self.block] * 16))
+        self.assertEqual(self.path.read_bytes.call_count, 10)
+
+    def counts(self, *, error=None, accepted=False, later=False):
+        name = "table.csv"
+        trace = dict(attempts=[dict(name=name, id="first", version="1", bound=True)],
+                     checks={name: dict(ok=accepted)}, software={name: "first"}, steps={name: [self.event]})
+        if error:
+            trace["runs"] = [dict(name=name, editor="first", error=error)]
+        if later:
+            trace["attempts"].append(dict(name=name, id="next", version="1", bound=True))
+            trace["software"][name] = "next"
+            trace["steps"][name].append(dict(self.event, editor="next", read_exhausted=True,
+                                                  read_denials=5, denied_phase="initial"))
+        memory = dict(capabilities={}, skills=[])
+        skillstore._record(memory, trace, {})
+        return memory["capabilities"]["first"]["1"][".csv"]
+
+    def test_denied_verification_is_neither_a_success_nor_an_incompatible_editor(self):
+        self.event.update(read_denials=5, denied_phase="confirm", read_exhausted=True, reset_copy=True)
+        counts = self.counts(error="Saved output read access denied", later=True)
+        self.assertEqual(counts["evidence"], {"read_denied": 1})
+        self.assertEqual((counts["written"], counts["failed"], counts["uncertain"]), (0, 0, 1))
+        self.assertTrue(skillstore._valid([], {"first": {"1": {".csv": counts}}}))
+        self.assertEqual(self.counts(error="Access denied")["failed"], 1)
+
+    def test_later_denial_does_not_erase_first_editor_failure(self):
+        self.assertEqual(self.counts(error="Saved output read access denied", later=True)["failed"], 1)
+
+    def test_unconfirmed_stage_does_not_clear_a_failure(self):
+        self.event.update(read_denials=5, read_exhausted=True, reset_copy=True)
+        counts = self.counts(error="Saved output read access denied")
+        self.assertEqual(counts["failed"], 1)
+        self.assertNotIn("read_denied", counts["evidence"])
+
+    def test_recovered_delay_learned_only_with_external_acceptance(self):
+        self.event.update(read_denials=1, denied_phase="initial", stable_reads=2, written=True, verified=True)
+        self.assertEqual(self.counts(accepted=True)["evidence"]["read_denied"], 1)
+        self.assertNotIn("read_denied", self.counts().get("evidence", {}))
+        self.event["stable_reads"] = 1
+        self.assertNotIn("read_denied", self.counts(accepted=True).get("evidence", {}))
 
 
 class DocumentTests(unittest.TestCase):

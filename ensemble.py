@@ -523,7 +523,7 @@ def responsive_order(name, choices, pool, failures, learned):
             return 7.8
         if group is RASTER and previous.get("target_preview"):
             return 7.6 if "export" in signals or "save" in signals else -1
-        if not previous and any(ext in group and ext != fmt and stats.get("written", 0) > stats.get("failed", 0)
+        if not (set(previous) - {"read_denied"}) and any(ext in group and ext != fmt and stats.get("written", 0) > stats.get("failed", 0)
                                 and {"native_submenu", "inline_export", "document_buffer", "native_buffer"}
                                 .intersection(stats.get("evidence", {})) for ext, stats in caps.items()):
             return 7.95
@@ -5699,8 +5699,8 @@ def run(tmp, x, port):
                         remedies = {key for ext, stats in history.items() if ext in TEXT_EXTENSIONS
                                     for key in stats.get("evidence", {})
                                     if key in {"lost_after_save", "shortcut_rejected", "visual_menu", "save_notice"}}
-                        if history.get(Path(n).suffix.lower(), {}).get("evidence", {}).get("range_rejected"):
-                            remedies.add("range_rejected")
+                        specific = history.get(Path(n).suffix.lower(), {}).get("evidence", {})
+                        remedies.update(k for k in ("range_rejected", "read_denied") if specific.get(k))
                         def locate(frame, text, x, y, size, box):
                             hwnd, previous, choices, _ = states[n]
                             if hwnd == apps[n][2] and buffercommit.same_heading(
