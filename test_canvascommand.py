@@ -15,6 +15,61 @@ def commands(undo=False):
     return [("File > Save", 33, True), ("Edit > Undo", 28, undo), ("Image > Rotate 90° left", 70, True)]
 
 
+class CanvasSamplingTests(unittest.TestCase):
+    def test_require_one_unambiguous_color_and_position(self):
+        full = dict(text="(13, 41) RGB(1, 2, 255) A=255 #0102FF")
+        self.assertEqual(canvas._pixel([full]), (13, 41, (1, 2, 255, 255)))
+        self.assertEqual(canvas._pixel([dict(name="(1, 2) #AABBCC")]), (1, 2, (170, 187, 204, 255)))
+        for rows in ([full, full], [dict(text=full["text"].replace("0102", "AA02"))],
+                     [dict(text="(4,5) RGB(400, 33, 0)")], [dict(text="(4,5) #112233 click")],
+                     [dict(text="(4,5)"), dict(text="#101010")]):
+            self.assertIsNone(canvas._pixel(rows))
+
+    def setUp(self):
+        self.image = Image.new("RGBA", (60, 40))
+        self.locations = [(12, 8), (42, 8), (12, 28), (42, 28)]
+        self.points = [(12, 10), (27, 10), (12, 20), (27, 20)]
+        for i, (x, y) in enumerate(self.locations):
+            self.image.putpixel((x, y), (20 + i, 40, 90, 255))
+            self.image.putpixel((59-x, y), (60 + i, 20, 60, 255))
+        self.live = [(x, y, self.image.getpixel((x, y))) for x, y in self.locations]
+
+    def test_recognize_pan_and_zoom_without_assuming_client_origin(self):
+        self.assertEqual(canvas._sampled_state(self.image, "mirror", self.points, self.live), "source")
+        result = self.image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        live = [(x, y, result.getpixel((x, y))) for x, y in self.locations]
+        self.assertEqual(canvas._sampled_state(self.image, "mirror", self.points, live), "target")
+        live[-1] = self.live[-1]
+        self.assertEqual(canvas._sampled_state(self.image, "mirror", self.points, live), "conflict")
+
+    def test_stale_skewed_and_ambiguous_reports_are_unknown(self):
+        for live in ([self.live[0]] * 4, self.live[::-1], self.live[:3],
+                     self.live[:3] + [(43, 28, self.live[-1][2])],
+                     [(x, y, self.live[0][2]) for x, y in self.locations]):
+            self.assertIsNone(canvas._sampled_state(self.image, "mirror", self.points, live))
+        self.assertIsNone(canvas._sampled_state(self.image, "mirror", self.points,
+                                                [(x * 20, y, c) for x, y, c in self.live]))
+
+    def test_transient_sample_conflict_requires_two_fresh_observations(self):
+        with patch.object(canvas, "_probe_pixels", side_effect=["source", "conflict", "target", "target"]) as sample:
+            case = CanvasCommandTests()
+            case._exercise(frames=["blank"] * 4)
+            self.assertEqual(case.commands, [70, 33])
+            self.assertTrue(case.event["visual"]["sample_recovered"])
+            self.assertTrue(sample.call_args.kwargs["alternate"])
+            self.assertNotIn("preview_verified", case.event)
+
+    def test_cannot_commit_after_sample_contradiction_or_loss(self):
+        for replies in (["target"], ["conflict"], ["source", "source"], ["source", None],
+                        ["source", "conflict", "conflict"], ["source", "conflict", "target", "source"]):
+            with self.subTest(replies=replies), patch.object(canvas, "_probe_pixels", side_effect=replies):
+                case = CanvasCommandTests()
+                with self.assertRaisesRegex(ValueError, "sample"):
+                    case._exercise(frames=["blank"] * 4)
+                self.assertNotIn(33, case.commands)
+                self.assertNotIn("written", case.event)
+
+
 class CanvasCommandTests(unittest.TestCase):
     def test_discovery_does_not_guess_disabled_or_ambiguous_labels(self):
         entries = commands()

@@ -156,6 +156,92 @@ def _view(app, child, source, ops):
     return match or "unknown", cap
 
 
+def _pixel(rows):
+    """Require a single position/color readout from the owned status bar."""
+    hits = []
+    for row in rows:
+        text = row.get("text") or row.get("name") or ""
+        m = re.fullmatch(r"\s*\((\d{1,6}),\s*(\d{1,6})\)\s*"
+                         r"(?:RGB\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)\s*)?"
+                         r"(?:A=(\d{1,3})\s*)?(?:#([0-9a-f]{6}))?\s*", text, re.I)
+        if not m or not (m[3] or m[7]):
+            continue
+        rgb = tuple(map(int, m.group(3, 4, 5))) if m[3] else tuple(bytes.fromhex(m[7]))
+        rgba = (*rgb, int(m[6] or 255))
+        if max(rgba) > 255 or (m[7] and bytes(rgb) != bytes.fromhex(m[7])):
+            return None
+        hits.append((int(m[1]), int(m[2]), rgba))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _sampled_state(image, op, points, readings):
+    """Check the spatial relation independently of the reported colors and window title."""
+    if len(readings) != 4 or len({value for _, _, value in readings}) < 3:
+        return None
+    (x, y, _), (u, b, _), (c, v, _), (p, q, _) = readings
+    if (c, b, p, q) != (x, y, u, v) or not (0 <= x < u and 0 <= y < v):
+        return None
+    dx, dy = points[-1][0] - points[0][0], points[-1][1] - points[0][1]
+    # The view can be scrolled and uniformly zoomed. Allow one pixel of rounding on each axis.
+    if abs((u - x) * dy - (v - y) * dx) > dx + dy:
+        return None
+
+    def matches(frame):
+        return (u < frame.width and v < frame.height
+                and all(frame.getpixel((i, j)) == color for i, j, color in readings))
+
+    before = matches(image)
+    after = matches(image.transpose(proof.TRANSFORMS[op]))
+    if before and after:
+        return None
+    return "source" if before else "target" if after else "conflict"
+
+
+def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alternate=False):
+    """Ask the application for live pixel feedback without moving the system cursor."""
+    if bridge is None:
+        return None
+    _, proc, root = app
+    roam.private_desktop()
+    bars = [h for h, kind, *_ in roam.children(root) if kind.casefold() in ("msctls_statusbar32", "statusbar")]
+    if len(bars) != 1:
+        return None
+    bar, = bars
+    binding = _active(app, path)
+    if binding[:2] != (child, modified):
+        raise ValueError("Changed canvas before sample")
+    w, h = gui.GetClientRect(child)[2:]
+    divisor = 4 if alternate else 5
+    a, b = min(w, binding[2][0]) // divisor, min(h, binding[2][1]) // divisor
+    if min(a, b) < 3 or max(w, h) > 32767:
+        return None
+    points = [(w // 2 + i, h // 2 + j) for j in (-b, b) for i in (-a, a)]
+    reads = []
+
+    def guard():
+        if (_active(app, path) != binding or gui.GetClientRect(child)[2:] != (w, h)
+                or not gui.IsChild(root, bar) or not gui.IsWindowVisible(bar) or roam.pid(bar) != proc.pid):
+            raise ValueError("Lost canvas sample binding")
+
+    start = time.monotonic()
+    for x, y in points:
+        guard()
+        if time.monotonic() - start > 1:
+            return None
+        gui.SendMessageTimeout(child, 0x200, 0, x | (y << 16), 2, 300)  # WM_MOUSEMOVE, no buttons
+        reading = _pixel(bridge.call(bar)["rows"])
+        if not reading:
+            return None
+        reads.append(reading)
+    guard()
+    with Image.open(source) as image:
+        state = _sampled_state(image.convert("RGBA"), op, points, reads)
+    key = "cross_samples" if alternate else "post_samples" if modified else "pre_samples"
+    visual[key] = dict(points=points, readings=reads, state=state,
+                       ms=round((time.monotonic() - start) * 1000, 2))
+    return state
+
+
 def _marker_removed(dirty, saved):
     """A short insertion must disappear while the trailing glyphs stay pixel-identical."""
     import numpy as np
@@ -217,6 +303,11 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
     visual.update(before=first, clean=_fingerprint(band))
     if first == "target":
         raise ValueError("Unexpected canvas target before edit")
+    sampled = None
+    if first in ("blank", "unknown"):
+        sampled = _probe_pixels(app, bridge, path, child, source, op, False, visual)
+        if sampled in ("target", "conflict"):
+            raise ValueError("Unexpected canvas sample before edit")
     issue(op, before, False, size)
     after = _snapshot(root, op)
     if (not after["undo"][2] or any(before[k][:2] != after[k][:2] for k in before)
@@ -233,6 +324,19 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
             time.sleep(.06)
     if current == "source" or (first == "source" and current != "target"):
         raise ValueError("Stale canvas after edit")
+    if sampled == "source":
+        state = _probe_pixels(app, bridge, path, child, source, op, True, visual)
+        if state == "conflict":
+            # A stale status report can mix two frames. Never replay the edit to resolve uncertainty.
+            visual["disputed_samples"] = visual.pop("post_samples", None)
+            time.sleep(.06)
+            if (_probe_pixels(app, bridge, path, child, source, op, True, visual) != "target"
+                    or _probe_pixels(app, bridge, path, child, source, op, True, visual, alternate=True) != "target"):
+                raise ValueError("Conflicting canvas sample after recheck")
+            visual["sample_recovered"] = True
+        elif state != "target":
+            raise ValueError("Unconfirmed canvas sample after edit")
+        visual["sampled_transition"] = True
     if first == "source" and current == "target":
         event["preview_verified"] = True
     elif band is not None and visual["clean"] and visual["dirty"] != visual["clean"]:

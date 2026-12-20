@@ -193,25 +193,55 @@ def _range_entry(app, bridge, view, field, body, event, active, unchanged):
     return True
 
 
-def _verify_saved(path, expected, event, bound, *, confirm=None, resume=None, original=None):
+def _write_signature(path, prior, expected):
+    """A newly plausible file length warrants waiting, never accepting the output."""
+    try:
+        current = path.stat()
+    except OSError:
+        return None
+    if (not current.st_ino or prior.st_dev != current.st_dev or current.st_nlink != 1
+            or current.st_mtime_ns <= prior.st_mtime_ns or not current.st_size):
+        return None
+    size = sum(len(line.encode("utf8")) for line in expected)
+    if any(current.st_size == size + bom + width * breaks
+           for width in (1, 2) for bom in (0, 3) for breaks in (len(expected) - 1, len(expected))):
+        return current.st_ino, current.st_mtime_ns, current.st_size
+
+
+def _verify_saved(path, expected, event, bound, *, confirm=None, resume=None, original=None, prior=None):
     """Retry only delivery reads. Any denial invalidates the current pair of samples."""
     class Blocked(Exception):
         pass
 
     limit = 10 if "read_denied" in event.get("learned_recovery", ()) else 5
 
+    candidate = None
+
     def sample(phase):
+        nonlocal limit, candidate
         if not bound():
             raise ValueError("Unbound save result")
+        if event.get("write_progress") and _write_signature(path, prior, expected) != candidate:
+            raise ValueError("Changed save result")
         try:
-            return path.read_bytes()
+            data = path.read_bytes()
         except PermissionError:
             count = event.get("read_denials", 0) + 1
             event.update(read_denials=count, denied_phase=phase)
+            # Some editors replace the file atomically. Require a stable post-save identity.
+            if limit < 10 and prior is not None and event.get("source_verified") and event.get("buffer_verified"):
+                if count == 1:
+                    candidate = _write_signature(path, prior, expected)
+                elif count >= limit and candidate and _write_signature(path, prior, expected) == candidate:
+                    event["write_progress"] = True
+                    limit = 10
             if count >= limit:
                 event["read_exhausted"] = True
                 raise ValueError("Saved output read access denied") from None
             raise Blocked from None
+        if event.get("write_progress") and _write_signature(path, prior, expected) != candidate:
+            raise ValueError("Changed save result")
+        return data
 
     for _ in range(16):
         time.sleep(.08)
@@ -235,7 +265,7 @@ def _verify_saved(path, expected, event, bound, *, confirm=None, resume=None, or
     raise ValueError("Document saved content mismatch")
 
 
-def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged):
+def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged, prior=None):
     """Use a verified selection when available, otherwise the bound UIA value operation."""
     import ensemble as e
 
@@ -283,11 +313,11 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
         e.guarded_input(app, ["ctrl+s"], event)
     else:
         event["actions"].append(event["commands"][-1][1])
-    return _verify_saved(path, expected, event, lambda: unchanged(saved=True), confirm=verified,
+    return _verify_saved(path, expected, event, lambda: unchanged(saved=True), confirm=verified, prior=prior,
                          resume=lambda stable: _resume_saved(app, bridge, event, stable))
 
 
-def _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged):
+def _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged, prior=None):
     """Use a managed document's selection API when it does not expose an edit HWND."""
     import ensemble as e
 
@@ -368,7 +398,7 @@ def _text_range(app, bridge, path, source_rows, expected, steps, event, active, 
         return (unchanged(saved=True) and proc.poll() is None and gui.IsWindow(root)
                 and roam.pid(root) == proc.pid and (not gui.IsWindowEnabled(root) or active() == root))
 
-    return _verify_saved(path, expected, event, bound)
+    return _verify_saved(path, expected, event, bound, prior=prior)
 
 
 def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, strategies=()):
@@ -388,6 +418,7 @@ def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, st
             or path.samefile(src) or path.read_bytes() != src.read_bytes() or e.lines_for_edit(src) != source_rows):
         raise ValueError("Changed input before buffer discovery")
     original = src.read_bytes()
+    prior = path.stat()
 
     def active():
         relay.active(proc, root)
@@ -429,11 +460,11 @@ def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, st
         pane = value_field(rows, source_rows)
         body = "\n".join(expected)
         if pane and len(body.encode("utf-16-le")) <= 1024:
-            return _replace_value(app, bridge, path, view, pane, body, expected, steps, event, active, unchanged)
+            return _replace_value(app, bridge, path, view, pane, body, expected, steps, event, active, unchanged, prior)
         if not body.isascii():
             return False
         if document(rows) and button(rows):
-            return _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged)
+            return _text_range(app, bridge, path, source_rows, expected, steps, event, active, unchanged, prior)
         mode = button(rows, mode=True)
         if not mode or active() != root:
             return False
@@ -505,4 +536,4 @@ def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, st
     def bound():
         return safe(path) and safe(src) and src.read_bytes() == original and active() == w
 
-    return _verify_saved(path, expected, event, bound, confirm=lambda: read() == expected, original=original)
+    return _verify_saved(path, expected, event, bound, confirm=lambda: read() == expected, original=original, prior=prior)

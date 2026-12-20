@@ -83,6 +83,49 @@ class ReadbackTests(unittest.TestCase):
             self.check_disk(*([b"old"] * 16))
         self.assertNotIn("written", self.event)
 
+    def test_recent_write_evidence_extends_observation_only(self):
+        self.event.update(source_verified=True, buffer_verified=True)
+        prior = Mock(st_dev=1, st_ino=2, st_mtime_ns=3, st_size=64)
+        self.path.stat.return_value = Mock(st_dev=1, st_ino=2, st_mtime_ns=4, st_size=len(self.content), st_nlink=1)
+        self.assertTrue(self.check_disk(*([self.block] * 5), self.content, self.content, prior=prior))
+        self.assertTrue(self.event["write_progress"])
+        self.assertEqual(self.event["stable_reads"], 2)
+        self.assertEqual(self.path.read_bytes.call_count, 7)
+
+    def test_extension_never_substitutes_for_readable_bytes(self):
+        self.event.update(source_verified=True, buffer_verified=True)
+        prior = Mock(st_dev=1, st_ino=2, st_mtime_ns=3, st_size=64)
+        self.path.stat.return_value = Mock(st_dev=1, st_ino=2, st_mtime_ns=4, st_size=len(self.content), st_nlink=1)
+        with self.assertRaisesRegex(ValueError, "read access denied"):
+            self.check_disk(*([self.block] * 16), prior=prior)
+        self.assertTrue(self.event["write_progress"])
+        self.assertNotIn("written", self.event)
+        self.assertEqual(self.path.read_bytes.call_count, 10)
+
+    def test_no_extension_for_stale_foreign_or_wrong_length_output(self):
+        prior = Mock(st_dev=1, st_ino=2, st_mtime_ns=3, st_size=64)
+        for change in (dict(st_dev=2), dict(st_nlink=2), dict(st_mtime_ns=3), dict(st_size=0), dict(st_size=55)):
+            self.event = dict(source_verified=True, buffer_verified=True)
+            self.path.reset_mock()
+            self.path.stat.return_value = Mock(**dict(dict(st_dev=1, st_ino=2, st_mtime_ns=4,
+                                                           st_size=len(self.content), st_nlink=1), **change))
+            with self.assertRaisesRegex(ValueError, "read access denied"):
+                self.check_disk(*([self.block] * 16), prior=prior)
+            self.assertNotIn("write_progress", self.event)
+            self.assertEqual(self.path.read_bytes.call_count, 5)
+
+    def test_stable_atomic_replacement_can_extend_but_switching_again_aborts(self):
+        prior = Mock(st_dev=1, st_ino=1, st_mtime_ns=2, st_size=22)
+        current = Mock(st_dev=1, st_ino=2, st_mtime_ns=3, st_size=len(self.content), st_nlink=1)
+        self.path.stat.return_value = current
+        self.assertTrue(self.check_disk(*([self.block] * 5), self.content, self.content, prior=prior))
+        self.event = dict(source_verified=True, buffer_verified=True)
+        other = Mock(st_dev=1, st_ino=4, st_mtime_ns=3, st_size=len(self.content), st_nlink=1)
+        self.path.stat.side_effect = [current] * 3 + [other]
+        with self.assertRaisesRegex(ValueError, "Changed save result"):
+            self.check_disk(*([self.block] * 5), self.content, self.content, prior=prior)
+        self.assertNotIn("written", self.event)
+
     def test_denial_budget_is_bounded_and_specific(self):
         with self.assertRaisesRegex(ValueError, "^Saved output read access denied$"):
             self.check_disk(*([self.block] * 16))
