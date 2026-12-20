@@ -114,8 +114,82 @@ def _resume_saved(app, bridge, event, on_disk):
     raise ValueError("Lost owner after save notice")
 
 
+def _range_entry(app, bridge, view, field, body, event, active, unchanged):
+    """Replace a confirmed full selection in an isolated, windowless multiline editor."""
+    import ensemble as e
+
+    if ("range_rejected" in event.get("learned_recovery", ()) or field.get("hwnd") != 0
+            or field["kind"] != "Edit" or "\n" not in field["text"] or not body or not body[0].isprintable()
+            or any(ord(c) > 0xffff or not (c.isprintable() or c in "\n\t") for c in body)):
+        return False
+    buttons = [r for r in view["rows"] if r["kind"] == "Button" and r.get("enabled") and r.get("invoke")
+               and re.fullmatch(r"(?i)(?:select all|全选)(?:\s*[\[(]ctrl\+a[\])])?", r["name"].strip())]
+    if len(buttons) != 1 or not button(view["rows"]):
+        return False
+    _, proc, root = app
+    roam.private_desktop()
+
+    def guard():
+        if active() != root or e.focus_child(proc, root) != root or not unchanged():
+            raise ValueError("Changed selection target")
+
+    def selection(snapshot):
+        guard()
+        return bridge.call(root, f" {field['id']} {snapshot['signature']} selection")
+
+    scope = selection(view)
+    if not scope.get("supported"):
+        return False
+    if not scope["whole"]:
+        guard()
+        if bridge.call(root)["signature"] != view["signature"]:
+            raise ValueError("Changed select control")
+        e.point(proc, root, *e.seek.center(root, buttons[0]))
+        event["actions"].append("select all")
+        guard()
+        current = bridge.call(root)
+        if value_field(current["rows"], field["text"].splitlines()) != field:
+            raise ValueError("Changed selection field")
+        if not selection(current).get("whole"):
+            event["range_rejected"] = True
+            raise ValueError("Unconfirmed full selection")
+    event.update(full_selection=True, prefix_checks=0)
+
+    def confirm(prefix):
+        guard()
+        rows = bridge.call(root)["rows"]
+        panes = [r for r in rows if r["id"] == field["id"] and r["kind"] == field["kind"]
+                 and r["box"] == field["box"] and r.get("hwnd") == 0 and r.get("enabled")
+                 and r.get("write") and r.get("focused") and r.get("focusable")]
+        if len(panes) != 1:
+            raise ValueError("Lost selection field")
+        if not isinstance(panes[0].get("text"), str) or panes[0]["text"].replace("\r\n", "\n") != prefix:
+            event["range_rejected"] = True
+            raise ValueError("Unconfirmed selection input")
+        event["prefix_checks"] += 1
+
+    # A dispatched character is never retried. Check that the first one displaced the whole source.
+    guard()
+    event["actions"].append("type into verified selection")
+    for i, char in enumerate(body):
+        if i and (char in "\n\t" or i % 32 == 0):
+            confirm(body[:i])
+        if e.focus_child(proc, root) != root:
+            raise ValueError("Changed input focus")
+        if char == "\n":
+            relay.native.send(root, 256, 13, 0x1C0001)
+            relay.native.send(root, 257, 13, 0xC01C0001)
+        else:
+            relay.native.send(root, 258, ord(char), 1)
+        if not i or char in "\n\t":
+            confirm(body[:i + 1])
+    confirm(body)
+    event["range_input"] = True
+    return True
+
+
 def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged):
-    """Use the existing UIA write operation, scoped to the observed tree signature."""
+    """Use a verified selection when available, otherwise the bound UIA value operation."""
     import ensemble as e
 
     _, _, root = app
@@ -123,10 +197,16 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
     if active() != root or not unchanged():
         raise ValueError("Changed document before value replacement")
     steps.append(event)
-    event.update(source_verified=True, value_pattern=True)
-    data = base64.b64encode(body.encode()).decode()
-    bridge.call(root, f" {field['id']} {view['signature']} write {data}")
-    event["actions"].append("replace verified value")
+    event["source_verified"] = True
+    started = time.perf_counter()
+    if not _range_entry(app, bridge, view, field, body, event, active, unchanged):
+        if active() != root or not unchanged():
+            raise ValueError("Lost value target")
+        event["value_pattern"] = True
+        data = base64.b64encode(body.encode()).decode()
+        bridge.call(root, f" {field['id']} {view['signature']} write {data}")
+        event["actions"].append("replace verified value")
+    event["entry_ms"] = round((time.perf_counter() - started) * 1000, 1)
 
     def verified(expected_button=None):
         if active() != root:
@@ -140,6 +220,8 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
                 and (current == title or trialedit.marked_title(title, current)))
 
     if not verified() or not unchanged() or active() != root:
+        if event.get("range_input"):
+            raise ValueError("Changed selection target after input")
         raise ValueError("Unconfirmed value replacement")
     event["buffer_verified"] = True
     # A previously interrupted menu save warrants looking for an independent toolbar control.

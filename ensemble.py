@@ -5471,6 +5471,8 @@ def run(tmp, x, port):
                         remedies = {key for ext, stats in history.items() if ext in TEXT_EXTENSIONS
                                     for key in stats.get("evidence", {})
                                     if key in {"lost_after_save", "shortcut_rejected", "visual_menu", "save_notice"}}
+                        if history.get(Path(n).suffix.lower(), {}).get("evidence", {}).get("range_rejected"):
+                            remedies.add("range_rejected")
                         def locate(frame, text, x, y, size, box):
                             hwnd, previous, choices, _ = states[n]
                             if hwnd == apps[n][2] and buffercommit.same_heading(

@@ -73,6 +73,26 @@ class Panel {
         var c=e.Current;
         if (c.ProcessId!=pid || c.IsOffscreen || !c.IsEnabled || c.IsPassword)
             throw new InvalidOperationException("Stale control");
+        if (p[4]=="selection" && c.ControlType==ControlType.Edit) {
+            object obj;
+            if (!c.HasKeyboardFocus || c.NativeWindowHandle!=0 ||
+                !e.TryGetCurrentPattern(TextPattern.Pattern,out obj))
+                return new {supported=false};
+            var pattern=(TextPattern)obj;
+            var value=((ValuePattern)e.GetCurrentPattern(ValuePattern.Pattern)).Current;
+            var document=pattern.DocumentRange;
+            if (value.IsReadOnly || String.IsNullOrEmpty(value.Value) || value.Value.Length>16384 ||
+                pattern.SupportedTextSelection!=SupportedTextSelection.Single ||
+                e.GetCachedPropertyValue(ValuePattern.ValueProperty,true) as string != value.Value ||
+                document.GetText(16385)!=value.Value)
+                return new {supported=false};
+            var ranges=pattern.GetSelection();
+            var start=System.Windows.Automation.Text.TextPatternRangeEndpoint.Start;
+            var end=System.Windows.Automation.Text.TextPatternRangeEndpoint.End;
+            bool whole=ranges.Length==1 && ranges[0].CompareEndpoints(start,document,start)==0 &&
+                ranges[0].CompareEndpoints(end,document,end)==0 && ranges[0].GetText(16385)==value.Value;
+            return new {supported=true,whole};
+        }
         if ((p[4]=="document" || p[4]=="selectdoc") && c.ControlType==ControlType.Document) {
             var pattern=(TextPattern)e.GetCurrentPattern(TextPattern.Pattern);
             var range=pattern.DocumentRange;

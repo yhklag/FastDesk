@@ -31,7 +31,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_v
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
-              "lost_after_save", "shortcut_rejected", "value_ignored", "save_notice", "visual_menu", "native_canvas",
+              "lost_after_save", "shortcut_rejected", "value_ignored", "range_rejected", "save_notice", "visual_menu", "native_canvas",
               "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
@@ -206,13 +206,16 @@ def _record(memory, trace, lesson):
             for e in segment:
                 if e.get("method") != "document_buffer" or not e.get("source_verified"):
                     continue
-                if (e.get("buffer_verified") and e.get("reset_copy") and e.get("commands")
+                if e.get("range_rejected"):
+                    _count(counts, "range_rejected")
+                elif (e.get("buffer_verified") and e.get("reset_copy") and e.get("commands")
                         and "stale window" in reason):
                     _count(counts, "lost_after_save")
                 elif (e.get("buffer_verified") and "ctrl+s" in e.get("actions", [])
                       and "saved content mismatch" in reason):
                     _count(counts, "shortcut_rejected")
-                elif not e.get("buffer_verified") and "Unconfirmed value replacement" in reason:
+                elif (not e.get("buffer_verified") and not e.get("range_input")
+                      and "Unconfirmed value replacement" in reason):
                     _count(counts, "value_ignored")
             if any(e.get("visible") == "target" and e.get("before") != e.get("after")
                    and e.get("after") and not e.get("ineffective") for e in segment):
