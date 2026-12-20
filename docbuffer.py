@@ -7,6 +7,7 @@ import time
 
 import win32gui as gui
 
+import buffercommit
 import relay
 import roam
 import trialedit
@@ -38,6 +39,55 @@ def value_field(rows, lines):
         return matches[0]
 
 
+def save_receipt(rows, filename):
+    """A receipt for this document, not a prompt to overwrite, save or discard it."""
+    messages = [r for r in rows if r["kind"] == "Text" and r["name"].strip()]
+    if len(messages) != 1 or not re.fullmatch(
+            re.escape(filename) + r"\s*(?:(?:(?:is|was|has been)\s+)?(?:successfully\s+)?saved"
+            r"(?:\s+successfully)?|已(?:成功)?保存|保存成功)[.!。！]?", messages[0]["name"].strip(), re.I):
+        return None
+    def title_control(r):
+        box, message = r.get("box"), messages[0].get("box")
+        return (box and message and box[1] + box[3] <= message[1]
+                and re.fullmatch(r"(?i)最小化|最大化|还原|关闭|minimize|maximize|restore|close", r["name"]))
+
+    buttons = [r for r in rows if r["kind"] == "Button" and not title_control(r)]
+    if (len(buttons) == 1 and buttons[0].get("enabled") and buttons[0].get("invoke")
+            and buttons[0]["name"].strip().casefold() in ("ok", "确定", "知道了")
+            and not any(r["kind"] in ("Edit", "Document", "CheckBox", "RadioButton", "ComboBox", "Hyperlink")
+                        for r in rows)):
+        return buttons[0]
+
+
+def _resume_saved(app, bridge, event, on_disk):
+    """Recover through an owned confirmation only after the expected bytes were seen."""
+    name, proc, root = app
+    if proc.poll() is not None or not gui.IsWindow(root) or roam.pid(root) != proc.pid:
+        raise ValueError("Editor exited after save")
+    if gui.IsWindowEnabled(root):
+        return
+    dialogs = roam.handles(proc)
+    if len(dialogs) != 1 or gui.GetWindow(dialogs[0], 4) != root:
+        raise ValueError("Unowned save dialog")
+    h = dialogs[0]
+    relay.active(proc, h)
+    view = bridge.call(h)
+    ok = save_receipt(view["rows"], name)
+    if (not ok or gui.IsWindowEnabled(root) or gui.GetWindow(h, 4) != root
+            or roam.handles(proc) != [h] or not on_disk()):
+        raise ValueError("Unconfirmed save notice")
+    bridge.call(h, f" {ok['id']} {view['signature']} press AA==")
+    event["actions"].append("acknowledge saved document")
+    event["dismissed_notice"] = True
+    for _ in range(14):
+        time.sleep(.06)
+        if gui.IsWindowEnabled(root) and roam.handles(proc) == [root]:
+            relay.active(proc, root)
+            event["resumed_save"] = True
+            return
+    raise ValueError("Lost owner after save notice")
+
+
 def _replace_value(app, bridge, path, view, field, body, expected, steps, event, active, unchanged):
     """Use the existing UIA write operation, scoped to the observed tree signature."""
     import ensemble as e
@@ -63,7 +113,16 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
     if not verified() or not unchanged() or active() != root:
         raise ValueError("Unconfirmed value replacement")
     event["buffer_verified"] = True
-    if not e.menuview.command(app[1], root, bridge, e.menuview.FILES, e.menuview.SAVE, event):
+    # A previously interrupted menu save warrants looking for an independent toolbar control.
+    alternative = button(view["rows"]) if "lost_after_save" in event.get("learned_recovery", ()) else None
+    if alternative and alternative.get("invoke"):
+        fresh = bridge.call(root)
+        if (button(fresh["rows"]) != alternative or not verified() or not unchanged() or active() != root):
+            raise ValueError("Changed toolbar save control")
+        e.point(app[1], root, *e.seek.center(root, alternative))
+        event["actions"].append("press save")
+        event["alternate_save"] = True
+    elif not e.menuview.command(app[1], root, bridge, e.menuview.FILES, e.menuview.SAVE, event):
         e.guarded_input(app, ["ctrl+s"], event)
     else:
         event["actions"].append(event["commands"][-1][1])
@@ -75,7 +134,12 @@ def _replace_value(app, bridge, path, view, field, body, expected, steps, event,
         if raw.decode("utf-8-sig").splitlines() != expected:
             continue
         time.sleep(.08)
-        if verified() and unchanged(saved=True) and path.read_bytes() == raw:
+
+        def stable():
+            return unchanged(saved=True) and path.read_bytes() == raw
+
+        _resume_saved(app, bridge, event, stable)
+        if verified() and stable():
             event.update(written=True, verified=True, stable_reads=2)
             return True
         break
@@ -173,7 +237,7 @@ def _text_range(app, bridge, path, source_rows, expected, steps, event, active, 
     raise ValueError("Document text save mismatch")
 
 
-def commit(app, bridge, path, source_rows, expected, steps, key):
+def commit(app, bridge, path, source_rows, expected, steps, key, locate=None, strategies=()):
     """Inspect the current editor. No keystroke or file write without an exact source readback."""
     import ensemble as e
 
@@ -205,7 +269,7 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
             return None
         return w
 
-    def locate(w):
+    def find_field(w):
         fields = [c for c, cls, _, _ in roam.children(w) if field_kind(cls)
                   and gui.IsChild(w, c) and gui.IsWindowEnabled(c) and gui.IsWindowVisible(c)
                   and roam.pid(c) == proc.pid]
@@ -216,7 +280,9 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
     if not w:
         return False
     event = dict(before=key, method="document_buffer", actions=[], overlay=w != root)
-    field = locate(w)
+    if strategies:
+        event["learned_recovery"] = sorted(strategies)
+    field = find_field(w)
     if not field and w == root:
         if e.matching_editor(root, source_rows):
             return False
@@ -243,16 +309,16 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
             time.sleep(.06)
             w = active()
             if w:
-                field = locate(w)
+                field = find_field(w)
                 if field:
                     break
         if not field:
             raise ValueError("No confirmed edit buffer after mode transition")
-    if not field or not all(line.isascii() for line in expected):
+    if not field or (not all(line.isascii() for line in expected) and relay.native.send(field, 2137) != 65001):
         return False
 
     def read():
-        if (active() != w or locate(w) != field or not safe(path) or not safe(src)
+        if (active() != w or find_field(w) != field or not safe(path) or not safe(src)
                 or src.read_bytes() != original):
             raise ValueError("Lost document pane binding")
         return relay.native.read_value(field, 16385).splitlines()
@@ -267,7 +333,7 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
     steps.append(event)
     event["source_verified"] = True
     event["predicted"] = dict(rows=len(expected), file="same name")
-    text = "\n".join(expected).encode("ascii")
+    text = "\n".join(expected).encode("utf-8")
     payload = ctypes.create_string_buffer(text, len(text) * 2 + 4)
     relay.native.send(field, 0xB1, 0, 0x7FFFFFFF)
     if read() != source_rows or path.read_bytes() != original:
@@ -293,7 +359,12 @@ def commit(app, bridge, path, source_rows, expected, steps, key):
         e.point(proc, root, *e.seek.center(root, fresh))
         event["actions"].append("press save")
     elif w == root:
-        e.guarded_input(app, ["ctrl+s"], event)
+        def confirm():
+            return read() == expected and path.read_bytes() == original
+        if not buffercommit.save(app, bridge, field, event, confirm, path=path, locate=locate):
+            if "shortcut_rejected" in strategies:
+                raise ValueError("Prior shortcut did not save this buffer")
+            e.guarded_input(app, ["ctrl+s"], event)
     else:
         raise ValueError("No verified save control on document owner")
     for _ in range(16):

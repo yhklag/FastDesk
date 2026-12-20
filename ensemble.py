@@ -30,6 +30,8 @@ import pcmtools
 import waveview
 import toolbar
 import menuview
+import buffercommit
+import canvascommand
 import librarybind
 
 HISTORY = studio.HISTORY | {"gifcam", "gmic-qt", "graphicsgale", "imagine", "krita", "pencil2d", "vieas"}
@@ -248,6 +250,9 @@ def buffer_signals(path, meta):
                 if re.search(rb"(?i)(?:pyqt[56]|pyside[26])[/\\.]qtwidgets", f.read(1 << 20)):
                     return {"widget_menu"}
             sample = data.lower().replace(b"\0", b"").replace(b"&", b"")
+    if (any(tag in sample for tag in (b"qtextedit", b"qplaintextedit")) and
+            all(tag in sample for tag in (b"qmenu", b"qfiledialog", b"getopenfilename", b"getsavefilename"))):
+        return {"widget_menu", "multiline", "value_buffer", "save"}
     if all(t in sample for t in (b"qplaintextedit", b"setplaintext", b"savefile", b"ctrl+s")):
         return {"multiline", "native_buffer", "file_buffer", "save", "value_buffer"}
     if (all(t in sample for t in (b"presentationframework", b"textbox", b"savefiledialog", b"writealltext"))
@@ -291,6 +296,8 @@ def resource_signals(path, meta):
                         data = f.read(min(probe_bytes, budget))
                     budget -= len(data)
                     raw = data.lower().replace(b"\0", b"").replace(b"&", b"")
+                    if all(x in raw for x in (b"defmdichildproc", b"getsavefilename", b"rotate", b"flip")):
+                        hints.update(("menu", "geometry", "rotate_save", "save"))
                     if b"rotate" in raw and b"savefile" in raw and b"openfile" in raw:
                         hints.add("rotate_save")
                     if re.search(rb"channel[ _]swap", raw) and b"invert" in raw and re.search(rb"select[ _]all", raw):
@@ -398,7 +405,8 @@ def responsive_order(name, choices, pool, failures, learned):
                for key in stats.get("evidence", {})}
     recovery = lessons & {"picker_buffer", "target_preview", "canvas_preview", "text_range", "editor_deadline", "runtime_missing",
                           "audio_route", "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
-                          "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only"}
+                          "native_submenu", "inline_export", "numeric_pcm", "menu_cycle", "path_only",
+                          "shortcut_rejected", "lost_after_save", "value_ignored"}
     seen = seen or shared or prefer_export or abs(bias) >= 2 or bool(recovery)
     if group is RASTER:
         seen = seen or any(stats.get("evidence", {}).get("menu_preview")
@@ -415,6 +423,11 @@ def responsive_order(name, choices, pool, failures, learned):
         accessible = re.search(r"(?i)\baccessible\b|screen.reader|无障碍", pool[key].get("desc", ""))
         editor = re.search(r"(?i)\b(?:image|photo|raster|audio|sound|wave) editor\b", pool[key].get("desc", ""))
         menu = "menu" in hints and (signal in hints or bool(accessible) or bool(editor))
+        if group is RASTER and {"menu", "geometry", "save", "rotate_save"} <= hints:
+            return 6.9
+        if (fmt == ".wav" and signal in hints
+                and re.search(r"(?i)\bwav\b|wave editor|wave file", pool[key].get("desc", ""))):
+            return 5.5
         if fmt == ".wav" and "wave_command" in hints and pair:
             return 7
         if group is RASTER and editor and "rotate_save" in hints:
@@ -440,6 +453,10 @@ def responsive_order(name, choices, pool, failures, learned):
                 hints = pool[k].get("signals", [])
                 if verified_output(name, k, pool, learned):
                     return 5
+                if {"widget_menu", "value_buffer"} <= set(hints):
+                    return 4.75
+                if "editable_mode" in hints and "multiline" in hints:
+                    return 4.5
                 if "widget_menu" in hints:
                     return 3.95
                 if "editor_menu" in hints:
@@ -471,9 +488,24 @@ def responsive_order(name, choices, pool, failures, learned):
             return -5
         if previous.get("editor_deadline"):
             return -4
+        signals = pool[key].get("signals", [])
+        if group is TEXT_EXTENSIONS:
+            outcomes = {flag for ext, stats in caps.items() if ext in group
+                        for flag in stats.get("evidence", {})}
+            if "lost_after_save" in outcomes and "widget_menu" in signals:
+                return 7.94
+            if "shortcut_rejected" in outcomes and "editable_mode" in signals:
+                return 7.86
+            if "value_ignored" in outcomes:
+                return -3
         if set(previous) & {"startup", "binding", "buffer_unsaved", "missing_picker", "menu_cycle", "path_only"}:
             return -2
-        signals = pool[key].get("signals", [])
+        if group is TEXT_EXTENSIONS and {"widget_menu", "value_buffer"} <= set(signals):
+            return 7.93
+        if group is TEXT_EXTENSIONS and "editable_mode" in signals and "multiline" in signals:
+            return 7.84
+        if fmt == ".wav" and media_hint(key) == 5.5:
+            return 7.45
         # A successful panel or writable document on a sibling format is a lead, not a pass.
         if group is TEXT_EXTENSIONS and "widget_menu" in signals:
             return 7.85 if "picker_buffer" in recovery else 7.35
@@ -605,7 +637,8 @@ def elect(pool, goal, names, learned=None):
             def fallback(k):
                 version = caps.get(k, {}).get(str(pool[k]["version"]), {})
                 evidence = version.get(Path(n).suffix.lower(), {}).get("evidence", {})
-                failed_start = (evidence.get("startup") or evidence.get("binding")) and k not in proven[n]
+                failed_start = (evidence.get("startup") or
+                                (evidence.get("binding") and not evidence.get("lost_after_save"))) and k not in proven[n]
                 return 2 if failed_start else int(bool(pool[k].get("reserve") and k not in proven[n]))
             ranked.sort(key=fallback)
         ranked.sort(key=lambda k: k not in proven[n])
@@ -4588,6 +4621,19 @@ def run(tmp, x, port):
         building = ex.submit(panels.build, tmp)
         reading = ex.submit(ocr, Image.new("RGB", (160, 30), "white"))
         pool, plan, selected = choose(cache, goal, names, x["exclude"], memory, x.get("additional"))
+        # Preserve the Unicode-capable pane for the input that needs it.
+        if len(texts) > 1:
+            wide = [n for n in texts if not all(s.isascii() for s in texts[n])]
+            if wide and len(wide) < len(texts):
+                chosen = {n: k for n, k in selected.items() if n not in texts}
+                for n in sorted(texts, key=lambda x: x not in wide):
+                    options = [k for k in plan["choices"].get(n, []) if k not in chosen.values()]
+                    if n in wide:
+                        options.sort(key=lambda k: "value_buffer" not in pool[k].get("signals", []))
+                    if options:
+                        chosen[n] = options[0]
+                if len(chosen) >= len(selected):
+                    selected = chosen
         # Numeric editors may receive a sealed copy of a supported sample payload only.
         for n, spec in sizes.items():
             if spec.get("kind") != "audio":
@@ -5051,6 +5097,22 @@ def run(tmp, x, port):
                     state["probe"].get("selection_feedback") or state["probe"].get("confirmed_tab")
                     or state.get("layout_keys") or "commit" in previous))
 
+        def localize_heading(n, frame, text, x, y):
+            if not vision_enabled() or seek.ms(start_at) >= 92000 or log.get("vision_unavailable"):
+                return x, y
+            try:
+                points = timed("locate", n, views.locate, frame, "open the " + text + " menu")
+                hit = dict(candidates=points, control=text, surface="document menu", ocr=[x, y])
+                log.setdefault("grounding", []).append(hit)
+                # A narrow, single-row menu often localizes well along only its long axis.
+                point = buffercommit.menu_point(points, frame.size, x, y)
+                if point:
+                    hit.update(accepted=point, used=True, row_aligned=point != tuple(points[0]))
+                    return point
+            except (ValueError, RuntimeError, OSError, TimeoutError) as err:
+                log["vision_unavailable"] = type(err).__name__
+            return x, y
+
         def locate_tool(snapshot, ops, event):
             # Only a corroborated toolbar control can become a command.
             if not vision_enabled() or seek.ms(start_at) >= 96000 or log.get("vision_unavailable"):
@@ -5114,10 +5176,16 @@ def run(tmp, x, port):
                         def inspect():
                             return screen(app, bridge, root, 0, {path.name: root / key / "local",
                                                                  ("expected", path.name): ops})
-                        snapshot = menuview.observe_canvas(app, inspect(), src, ops, item["signals"], inspect, item)
+                        snapshot = inspect()
                         state = snapshot[3]
                         if carrier:
                             item.update(carrier=path.name, representation="pcm_byte_planes")
+                        if canvascommand.offered(app, path, ops):
+                            receipt.update(helper=key, before=state["key"], window=path.name)
+                            canvascommand.edit(app, bridge, path, ops, receipt)
+                            return
+                        snapshot = menuview.observe_canvas(app, snapshot, src, ops, item["signals"], inspect, item)
+                        state = snapshot[3]
                         if toolbar.route(state, ops):
                             receipt.update(helper=key, before=state["key"], window=path.name)
                             locate_tool(snapshot, ops, receipt)
@@ -5257,6 +5325,8 @@ def run(tmp, x, port):
             if n in texts:
                 return ex.submit(dict, keep=objective.get("keep"))
             if n in pictures:
+                if not history and canvascommand.offered(apps[n], work / n, objective.get("expected_pixels", [])):
+                    return ex.submit(dict, matched="native_canvas")
                 if not history and "canvas_observations" not in state:
                     observations = {}
                     def refresh():
@@ -5341,13 +5411,25 @@ def run(tmp, x, port):
                 png = pcmroute.stage_raster(work / n, directory, ops[0])
                 route_raster(png, ["half"], receipt, carrier=n)
                 event = dict(window=n, matched="pcm_raster", actions=receipt["actions"], raster=receipt)
-                pcmroute.finish_raster(work / n, png, event, ops[0])
+                try:
+                    pcmroute.finish_raster(work / n, png, event, ops[0])
+                except PermissionError as err:
+                    # Only release the private reader of this unchanged delivery copy.
+                    if (n not in apps or not err.filename2 or Path(err.filename2) != work / n
+                            or changed(work / n, prior[n]) or roam.pid(apps[n][2]) != apps[n][1].pid):
+                        raise
+                    retire(n)
+                    save(n, None)
+                    event["released_reader"] = True
+                    pcmroute.finish_raster(work / n, png, event, ops[0])
                 selected[n] = receipt["helper"]
                 log["versions"][selected[n]] = pool[selected[n]]["version"]
                 log["steps"][n].append(event)
                 save(n, None)
                 log["errors"].pop(n, None)
             except (ValueError, RuntimeError, OSError, gui.error) as err:
+                if n not in apps:
+                    log["errors"][n] = str(err)[:120]
                 log["runs"].append(dict(name=n, error=str(err)[:100], raster=receipt))
             record()
 
@@ -5380,8 +5462,17 @@ def run(tmp, x, port):
                         expected = log.get("audit", {}).get("rows", {}).get(n) or selection(
                             texts[n], req["keep"], log["objectives"][n].get("ordered", False))
                         evidence = states[n][3]
+                        versions = memory.get("capabilities", {}).get(selected[n], {})
+                        history = versions.get(str(pool[selected[n]].get("version")), {})
+                        remedies = {key for ext, stats in history.items() if ext in TEXT_EXTENSIONS
+                                    for key in stats.get("evidence", {})
+                                    if key in {"lost_after_save", "shortcut_rejected", "visual_menu", "save_notice"}}
+                        # A verified menu can be rediscovered locally without repeating expensive inference.
+                        def locate(frame, text, x, y):
+                            return localize_heading(n, frame, text, x, y)
                         if expected and timed("inspect buffer", n, docbuffer.commit, apps[n], bridge, work / n,
-                                              texts[n], expected, log["steps"][n], evidence["key"]):
+                                              texts[n], expected, log["steps"][n], evidence["key"],
+                                              None if "visual_menu" in remedies else locate, remedies):
                             save(n, None)
                             continue
                         ready_text(n)
@@ -5414,7 +5505,12 @@ def run(tmp, x, port):
                         )
                         save(n, None)
                         continue
-                    if req.get("matched") == "observed_menu":
+                    if req.get("matched") == "native_canvas":
+                        event = dict(window=n, before=states[n][3]["key"], matched="native_canvas", actions=[])
+                        log["steps"][n].append(event)
+                        timed("input", n, canvascommand.edit, apps[n], bridge, work / n, log["audit"]["images"][n], event)
+                        nxt = None
+                    elif req.get("matched") == "observed_menu":
                         event = dict(window=n, before=states[n][3]["key"], matched="observed_menu", actions=[])
                         log["steps"][n].append(event)
                         timed("input", n, observed_menu, apps[n], work / n, log["audit"]["images"][n], event)

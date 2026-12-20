@@ -156,6 +156,65 @@ class MediaProofTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof.arithmetic(row, ["+", {"literal": 2}, "3"])
 
+    def test_relative_position_after_expression_and_precision(self):
+        columns = ["batch", "entry", "exit"]
+        for clause in ("紧跟 batch", "整数，放在 entry 前", "必须大于 4，整数紧跟 batch"):
+            goal = "净值 net 为 exit 减 entry，" + clause
+            self.assertEqual(proof.insertion_requirement(goal, columns), ("net", 1))
+            self.assertFalse(proof.column_layout_matches(goal, [",".join(columns)], ["batch,entry,net,exit"]))
+        self.assertIsNone(proof.insertion_requirement("net 为 exit 减 entry，紧跟 batch_id", columns))
+        self.assertIsNone(proof.insertion_requirement("net 为 exit 减 elsewhere，紧跟 batch", columns))
+        with self.assertRaises(ValueError):
+            proof.insertion_requirement("net 为 exit 减 entry，紧跟 batch", columns + ["batch"])
+
+    def test_repair_declared_insert_and_missing_numeric_replacement(self):
+        src = {"series": ["id,arrival,depart", "x,4,7", "y,1,5"], "points": ["1 40", "2 80"]}
+        goal = "gap 为 depart 减 arrival，整数紧跟 id。点集第二列换算成每十份。"
+        text = {"header": 1, "and": [], "compute": {"expr": ["-", 3, 2], "insert": 4, "name": "gap"}}
+        bad = {"header": 0, "and": [[1, ">", 0]]}
+        fixed = {"header": 0, "and": [], "compute": {"expr": ["/", 2, "10"], "replace": 2}}
+        replies = [{"filters": {"series": dict(text, compute=text["compute"].copy()), "points": r}}
+                   for r in (bad, fixed)]
+        with patch.object(proof.discovery, "decide", side_effect=replies) as model:
+            result = proof.derive(goal, src, {})
+        self.assertEqual(result["retries"], 1)
+        self.assertEqual(model.call_args.args[1]["required_columns"],
+                         {"series": {"name": "gap", "insert": 2}, "points": {"replace": 2}})
+        self.assertEqual(result["rows"], {"series": ["id,gap,arrival,depart", "x,3,4,7", "y,4,1,5"],
+                                          "points": ["1 4", "2 8"]})
+
+    def test_typed_expression_reuse_needs_independent_named_bound(self):
+        rows = {"src": ["size,kind", "4,A", "2,B", "5,C"]}
+        calc = {"expr": ["*", {"field": 1}, {"literal": "2"}], "name": "units", "insert": 3}
+        for by in (["result"], ["*", 1, 2], "units"):
+            rule = {"header": 1, "and": [[["*", 1, 2], "<=", 8]], "compute": calc,
+                    "sort": [[[by, "asc", "number"]]]}
+            with patch.object(proof.discovery, "decide", return_value={"filters": {"src": rule}}):
+                with self.assertRaises(ValueError):
+                    proof.derive("units", rows, {})
+                verified = proof.derive("units 不超过 8，units 为 size 乘 2", rows, {})
+            self.assertEqual(verified["rows"]["src"], ["size,kind,units", "2,B,4", "4,A,8"])
+            self.assertEqual(verified["filters"]["src"]["and"], [["result", "<=", 8]])
+        self.assertFalse(proof.computed_ref(["*", 1, 3], calc, []))
+        self.assertFalse(proof.computed_ref(["*", True, 2], calc, []))
+
+    def test_conditional_media_uses_only_retained_computed_values(self):
+        source = {"matrix": ["key,hi,lo", "x,7,9", "y,8,6"]}
+        formula = {"name": "delta", "expr": ["-", 2, 3], "insert": 4}
+        spec = {"header": 1, "and": [[1, "==", "y"]], "compute": formula}
+        for ref in ("result", "delta", 4):
+            branch = {"when": ["matrix", "any", ref, "<", 0], "then": ["mirror"], "else": ["cw"]}
+            with patch.object(proof.discovery, "decide",
+                              return_value={"filters": {"matrix": spec}, "images": {"picture": branch}}):
+                self.assertEqual(proof.derive("delta", source, {"picture": {}})["images"]["picture"], ["cw"])
+            formula["insert"] = 2
+            branch["when"][2] = 4
+            with patch.object(proof.discovery, "decide",
+                              return_value={"filters": {"matrix": spec}, "images": {"picture": branch}}):
+                with self.assertRaisesRegex(ValueError, "Invalid field in media condition"):
+                    proof.derive("delta", source, {"picture": {}})
+            formula["insert"] = 4
+
     def test_retry_invalid_compute_requires_explicit_literal(self):
         def response(rhs):
             calc = {"expr": ["/", {"field": 2}, rhs], "replace": 2, "places": 2}

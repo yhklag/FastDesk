@@ -31,6 +31,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "tree_chec
               "clock_44100", "clock_48000", "clock_96000", "menu_preview", "verified_menu", "native_buffer",
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
+              "lost_after_save", "shortcut_rejected", "value_ignored", "save_notice", "visual_menu",
               "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
@@ -144,6 +145,18 @@ def _record(memory, trace, lesson):
                 owner = e.get("editor") or owner
                 if owner == app:
                     segment.append(e)
+            reason = failures.get((name, app), "")
+            for e in segment:
+                if e.get("method") != "document_buffer" or not e.get("source_verified"):
+                    continue
+                if (e.get("buffer_verified") and e.get("reset_copy") and e.get("commands")
+                        and "stale window" in reason):
+                    _count(counts, "lost_after_save")
+                elif (e.get("buffer_verified") and "ctrl+s" in e.get("actions", [])
+                      and "saved content mismatch" in reason):
+                    _count(counts, "shortcut_rejected")
+                elif not e.get("buffer_verified") and "Unconfirmed value replacement" in reason:
+                    _count(counts, "value_ignored")
             if any(e.get("visible") == "target" and e.get("before") != e.get("after")
                    and e.get("after") and not e.get("ineffective") for e in segment):
                 _count(counts, "target_preview")
@@ -168,6 +181,13 @@ def _record(memory, trace, lesson):
                     break
         elif written and check is True and name not in trace.get("errors", {}):
             counts["written"] += 1
+            for event in events[start:]:
+                if (event.get("method") == "document_buffer" and event.get("written")
+                        and event.get("verified") and event.get("stable_reads") == 2):
+                    if event.get("resumed_save"):
+                        _count(counts, "save_notice")
+                    if event.get("menu_save"):
+                        _count(counts, "visual_menu")
             if (opened.get("method") == "observed menu" and opened.get("path_verified")
                     and any(e.get("method") == "document_buffer" and e.get("source_verified")
                             and e.get("buffer_verified") and e.get("written") for e in events[start:])):
