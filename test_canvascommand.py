@@ -63,7 +63,8 @@ class CanvasCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MDI child"):
                 canvas._active(app, path)
 
-    def _exercise(self, *, undo=True, dimensions=(2, 3), drift=False, corrupt=False):
+    def _exercise(self, *, undo=True, dimensions=(2, 3), drift=False, corrupt=False,
+                  frames=None, prediction=None):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             source = Path(directory).resolve() / "inputs" / "clip.png"
             path = source.parent.parent / "delivery" / source.name
@@ -75,7 +76,20 @@ class CanvasCommandTests(unittest.TestCase):
             shutil.copyfile(source, path)
             stage = []
             self.commands = stage
-            event = {}
+            self.event = event = {}
+            statuses = iter(frames or ["blank"] * 3)
+
+            def view(*args):
+                band = Image.new("RGB", (240, 25), (125, 135, 155))
+                band.putpixel((12, 8), (255, 255, 255))
+                shift = 6 if stage == [70] else 0
+                if shift:
+                    band.putpixel((41, 7), (0, 0, 0))
+                for i in range(20):
+                    band.putpixel((44 + shift + i, 8), (i * 9, 0, 0))
+                return next(statuses), band
+
+            stack.enter_context(patch.object(canvas, "_view", side_effect=view, create=True))
 
             def send(root, message, command, *args):
                 stage.append(command)
@@ -97,10 +111,100 @@ class CanvasCommandTests(unittest.TestCase):
                                         (canvas, "_active", {"side_effect": active}),
                                         (canvas.time, "sleep", {})):
                 stack.enter_context(patch.object(owner, key, **options))
-            canvas.edit((path.name, None, 1), None, path, ["ccw"], event)
+            extra = {"read_caption": lambda im: prediction} if prediction else {}
+            canvas.edit((path.name, None, 1), None, path, ["ccw"], event, **extra)
             self.assertEqual(stage, [70, 33])
             self.assertEqual(event["stable_reads"], 2)
             self.assertTrue(event["pixels_verified"])
+
+    def test_stale_frame_resampled_then_confirmed_without_model(self):
+        self._exercise(frames=["source", "source", "target", "target"])
+        self.assertTrue(self.event["preview_verified"])
+        self.assertEqual(self.event["visual"]["resampled"], 1)
+        self.assertTrue(self.event["visual"]["cycle"])
+
+    def test_wrong_before_or_after_does_not_save(self):
+        for frames, sent in ((["target"], []), (["source"] * 4, [70])):
+            with self.subTest(frames=frames), self.assertRaisesRegex(ValueError, "canvas"):
+                self._exercise(frames=frames)
+            self.assertEqual(self.commands, sent)
+            self.assertNotIn("observed", self.event)
+
+    def test_caption_is_independent_of_canvas_content(self):
+        for prediction in ("marked", "clean", "unknown"):
+            with self.subTest(prediction=prediction):
+                self._exercise(frames=["blank"] * 5, prediction=prediction)
+                self.assertEqual(self.event["visual"]["model"], prediction)
+                self.assertNotIn("preview_verified", self.event)
+                self.assertEqual(self.event["visual"]["cycle"], prediction == "marked")
+                self.assertTrue(self.event["pixels_verified"])
+
+    def test_blank_or_ambiguous_frame_does_not_claim_preview(self):
+        for status in ("ambiguous", "blank", "unknown"):
+            self._exercise(frames=[status] * 3)
+            self.assertNotIn("preview_verified", self.event)
+
+    def test_caption_never_certifies_bad_file(self):
+        with self.assertRaisesRegex(ValueError, "pixel mismatch"):
+            self._exercise(frames=["blank"] * 3, prediction="marked", corrupt=True)
+        self.assertNotIn("observed", self.event)
+        self.assertFalse(self.event.get("save_verified"))
+
+    def test_saved_canvas_cannot_revert_to_source(self):
+        with self.assertRaisesRegex(ValueError, "canvas"):
+            self._exercise(frames=["source", "target", "source"])
+        self.assertNotIn("observed", self.event)
+
+    def test_marker_needs_same_trailing_pixels_after_save(self):
+        first = Image.new("RGB", (200, 20))
+        second = first.copy()
+        for i in range(30):
+            first.putpixel((70 + i, 12), (i * 7, 99, 123))
+            second.putpixel((65 + i, 12), (i * 7, 99, 123))
+        first.putpixel((62, 5), (225, 12, 22))
+        self.assertTrue(canvas._marker_removed(first, second))
+        self.assertFalse(canvas._marker_removed(second, first))
+        self.assertFalse(canvas._marker_removed(first, first))
+        self.assertFalse(canvas._marker_removed(first, None))
+        second.putpixel((84, 12), (0, 0, 0))
+        self.assertFalse(canvas._marker_removed(first, second))
+
+    def test_view_ignores_moving_or_unowned_documents(self):
+        image = Image.new("RGB", (640, 480))
+        with (patch.object(canvas.gui, "GetWindowRect", return_value=(1, 1, 420, 320)),
+              patch.object(canvas.gui, "ScreenToClient", side_effect=lambda w, pt: pt),
+              patch.object(canvas.gui, "ClientToScreen", return_value=(8, 26)),
+              patch.object(canvas.gui, "GetClientRect", return_value=(0, 0, 400, 260)) as bounds,
+              patch.object(canvas.roam, "render", return_value=image),
+              patch.object(canvas.roam, "pid", return_value=27) as owner):
+            args = (("view.png", unittest.mock.Mock(pid=27), 1), 2, Path("view.png"), ["half"])
+            self.assertEqual(canvas._view(*args), ("blank", None))
+            owner.return_value = 12
+            self.assertEqual(canvas._view(*args), ("unknown", None))
+            owner.return_value = 27
+            bounds.side_effect = [(0, 0, 400, 260), (0, 0, 400, 258)]
+            self.assertEqual(canvas._view(*args), ("unknown", None))
+
+    def test_large_uniform_center_does_not_hide_edge_content(self):
+        import ensemble
+
+        frame = Image.new("RGB", (240, 240))
+        frame.putpixel((12, 42), (255, 200, 120))
+        with (patch.object(canvas.gui, "GetWindowRect", return_value=(0, 0, 240, 240)),
+              patch.object(canvas.gui, "ScreenToClient", side_effect=lambda w, pt: pt),
+              patch.object(canvas.gui, "ClientToScreen", return_value=(0, 20)),
+              patch.object(canvas.gui, "GetClientRect", return_value=(0, 0, 240, 220)),
+              patch.object(canvas.roam, "render", return_value=frame),
+              patch.object(canvas.roam, "pid", return_value=27),
+              patch.object(ensemble, "canvas_probe", return_value={"visible": "source"}) as probe):
+            app = ("a.png", unittest.mock.Mock(pid=27), 1)
+            self.assertEqual(canvas._view(app, 2, Path("a.png"), ["cw"])[0], "source")
+            probe.assert_called_once()
+
+    def test_lost_visible_document_cannot_continue(self):
+        with self.assertRaisesRegex(ValueError, "Stale canvas"):
+            self._exercise(frames=["source", "unknown", "blank", "unknown"])
+        self.assertEqual(self.commands, [70])
 
     def test_only_matching_lossless_output_commits(self):
         self._exercise()

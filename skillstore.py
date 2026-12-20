@@ -32,7 +32,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_v
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "document_buffer", "canvas_panel", "clip_render",
               "lost_after_save", "shortcut_rejected", "value_ignored", "range_rejected", "save_notice", "visual_menu", "native_canvas",
-              "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
+              "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
 
@@ -259,6 +259,13 @@ def _record(memory, trace, lesson):
                     _count(counts, "visual_menu")
             if technique == "native_canvas":
                 _count(counts, technique)
+                visual = last.get("raster", last).get("visual") or {}
+                if (isinstance(visual, dict) and visual.get("cycle") is True
+                        and visual.get("marker_removed") is True and visual.get("model") == "marked"
+                        and not visual.get("learned")
+                        and all(re.fullmatch(r"[0-9a-f]{16}", str(visual.get(k, ""))) for k in ("clean", "dirty", "final"))
+                        and visual["dirty"] not in (visual["clean"], visual["final"])):
+                    _count(counts, "caption_cycle")
             if any(e.get("raster", e).get("method") == "toolbar" and e.get("raster", e).get("pixels_verified")
                    for e in current):
                 _count(counts, "raster_toolbar")

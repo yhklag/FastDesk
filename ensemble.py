@@ -5240,6 +5240,28 @@ def run(tmp, x, port):
                 log["vision_unavailable"] = type(err).__name__
             return x, y
 
+        def edit_canvas(app, bridge, path, ops, event, deadline=None):
+            editor = event.get("helper") or selected[app[0]]
+            versions = memory.get("capabilities", {}).get(editor, {})
+            caps = versions.get(str(pool[editor]["version"]), {}).get(path.suffix.lower(), {})
+            learned = (caps.get("written") and caps.get("evidence", {}).get("caption_cycle")
+                       and not caps.get("failed"))
+
+            def read_caption(image):
+                until = time.monotonic() + 12
+                if deadline is not None:
+                    until = min(until, deadline)
+                if seek.ms(start_at) >= 92000 or log.get("vision_unavailable") or until <= time.monotonic():
+                    return "unknown"
+                try:
+                    return timed("local view", app[0], views.caption_state, image, until)
+                except Exception as err:
+                    log["vision_unavailable"] = type(err).__name__
+                    return "unknown"
+
+            reader = read_caption if vision_enabled() and views.backend != "gui-actor" else None
+            canvascommand.edit(app, bridge, path, ops, event, read_caption=reader, learned_caption=bool(learned))
+
         def locate_tool(snapshot, ops, event):
             # Only a corroborated toolbar control can become a command.
             if not vision_enabled() or seek.ms(start_at) >= 96000 or log.get("vision_unavailable"):
@@ -5295,6 +5317,7 @@ def run(tmp, x, port):
                             owned.wait(timeout=3)
                             item["released_verified_document"] = other
                     child, _ = start(cache, root, path.parent, pool[key], key, path.name)
+                    caption_limit = time.monotonic() + 23
                     with operation_limit(child, 32, "raster transform"):
                         src = root / "inputs" / path.name
                         hwnd = load_window(child, path.name, bridge, src, delivery=path, probe=item)
@@ -5313,7 +5336,7 @@ def run(tmp, x, port):
                             receipt["observation"] = dict(frame=state["frame_key"], controls=len(state["items"]),
                                                           visible=state.get("capability", {}).get("visible"),
                                                           skipped_ocr=bool(state.get("native_observation")))
-                            canvascommand.edit(app, bridge, path, ops, receipt)
+                            edit_canvas(app, bridge, path, ops, receipt, caption_limit)
                             return
                         if state.get("native_observation"):
                             snapshot = inspect()
@@ -5649,7 +5672,7 @@ def run(tmp, x, port):
                     if req.get("matched") == "native_canvas":
                         event = dict(window=n, before=states[n][3]["key"], matched="native_canvas", actions=[])
                         log["steps"][n].append(event)
-                        timed("input", n, canvascommand.edit, apps[n], bridge, work / n, log["audit"]["images"][n], event)
+                        timed("input", n, edit_canvas, apps[n], bridge, work / n, log["audit"]["images"][n], event)
                         nxt = None
                     elif req.get("matched") == "observed_menu":
                         event = dict(window=n, before=states[n][3]["key"], matched="observed_menu", actions=[])

@@ -96,6 +96,29 @@ class SkillStoreTests(unittest.TestCase):
             self.assertEqual(ensemble.learn(t), {})
             model.assert_not_called()
 
+    def test_only_verified_marker_can_teach_a_caption_cycle(self):
+        t = self.trace
+        step = t["steps"][self.name][0]
+        visual = dict(clean="a" * 16, dirty="b" * 16, final="a" * 16, model="marked", cycle=True, marker_removed=True)
+        step.update(method="native_canvas", predicted=["half"], observed=["half"], stable_reads=2,
+                    source_verified=True, written=True, save_verified=True, pixels_verified=True,
+                    saved_digest="proof", visual=visual)
+
+        def learned():
+            caps = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+            return caps.get("evidence", {}).get("caption_cycle", 0)
+
+        self.assertEqual(learned(), 1)
+        for mismatch in (dict(learned=True), dict(model="clean"), dict(dirty=visual["final"]),
+                         dict(marker_removed=False), dict(final=None), dict(cycle=False)):
+            step["visual"] = dict(visual, **mismatch)
+            self.assertEqual(learned(), 0)
+        step.update(visual=visual, stable_reads=1)
+        self.assertEqual(learned(), 0)
+        step["stable_reads"] = 2
+        t["checks"][self.name]["ok"] = False
+        self.assertEqual(learned(), 0)
+
     def test_audio_undo_requires_matching_history(self):
         name = "test.wav"
         step = dict(method="menu", confirmed_audio=["swap"], written=True, samples_verified=True)

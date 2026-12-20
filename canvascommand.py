@@ -1,4 +1,5 @@
 """Discover native image commands using live MDI document, menu and undo state."""
+import hashlib
 import re
 import time
 import unicodedata
@@ -115,7 +116,72 @@ def _digest(path):
     return relay.digest(path)
 
 
-def edit(app, bridge, path, ops, event):
+def _view(app, child, source, ops):
+    """Read the active document's client and title from the same owned frame."""
+    import ensemble
+
+    _, proc, root = app
+
+    def bounds():
+        x, y, r, b = gui.GetWindowRect(child)
+        left, top = gui.ScreenToClient(root, (x, y))
+        u, v = gui.ScreenToClient(root, gui.ClientToScreen(child, (0, 0)))
+        w, h = gui.GetClientRect(child)[2:]
+        return left, top, u, v, w, h
+
+    try:
+        box = bounds()
+        frame = roam.render(proc, root)
+        if box != bounds() or roam.pid(child) != proc.pid:
+            return "unknown", None
+    except (ValueError, gui.error):
+        return "unknown", None
+    left, top, x, y, w, h = box
+    if not (0 <= left <= x and 0 <= top < y and 0 < w <= frame.width - x and 0 < h <= frame.height - y):
+        return "unknown", None
+    # Keep the document text, excluding the icon and title-bar action buttons.
+    height = y - top
+    cap = None
+    if 12 <= height <= 96 and w > height * 6:
+        cap = frame.crop((x, top + height // 5, x + w - 3 * height, y))
+        if cap.getcolors(4):
+            cap = None
+    body = frame.crop((x, y, x + w, y + h))
+    center = body.crop((w // 8, h // 8, w - w // 8, h - h // 8))
+    if body.getcolors(1):
+        return "blank", cap
+    match = ensemble.canvas_probe(source, body, {}, ops).get("visible")
+    if not match and center.getcolors(1) and body.getcolors(256):
+        return "blank", cap
+    return match or "unknown", cap
+
+
+def _marker_removed(dirty, saved):
+    """A short insertion must disappear while the trailing glyphs stay pixel-identical."""
+    import numpy as np
+
+    if dirty is None or saved is None or dirty.size != saved.size:
+        return False
+    a, b = np.asarray(dirty), np.asarray(saved)
+    cols = np.flatnonzero((a != b).any(axis=(0, 2)))
+    if len(cols) < 12 or cols[0] < dirty.height:
+        return False
+    x, end = cols[0], cols[-1] + 1
+    candidates = [i for i in range(2, min(dirty.height, (end - x) // 2))
+                  if np.array_equal(a[:, x+i:end], b[:, x:end-i])]
+    if len(candidates) != 1:
+        return False
+    shift, = candidates
+    # A solid background or a second displaced marker cannot prove a title transition.
+    return len(np.unique(b[:, x:end-shift].reshape(-1, 3), axis=0)) >= 4
+
+
+def _fingerprint(band):
+    if band is not None:
+        return hashlib.sha256(band.tobytes()).hexdigest()[:16]
+
+
+def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=False):
     """Accept an edit only after the active document changes and the saved pixels agree."""
     roam.private_desktop()
     name, proc, root = app
@@ -145,12 +211,41 @@ def edit(app, bridge, path, ops, event):
         event.setdefault("actions", []).append(label)
         gui.SendMessageTimeout(root, 0x111, command, 0, 2, 2500)  # WM_COMMAND
 
+    visual = event["visual"] = {}
+    first, band = _view(app, child, source, ops)
+    visual.update(before=first, clean=_fingerprint(band))
+    if first == "target":
+        raise ValueError("Unexpected canvas target before edit")
     issue(op, before, False, size)
     after = _snapshot(root, op)
     if (not after["undo"][2] or any(before[k][:2] != after[k][:2] for k in before)
             or _active(app, path) != (child, True, target)):
         raise ValueError("Unconfirmed canvas undo or geometry")
-    event.update(menu_feedback=dict(undo_before=False, undo_after=True, dirty=True, size=target), observed=[op])
+    event.update(menu_feedback=dict(undo_before=False, undo_after=True, dirty=True, size=target))
+    for attempt in range(3):
+        current, band = _view(app, child, source, ops)
+        visual.update(after=current, dirty=_fingerprint(band), resampled=attempt)
+        if (current != "source" and (first != "source" or current == "target")
+                and (not visual["clean"] or visual["dirty"] != visual["clean"])):
+            break
+        if attempt < 2:
+            time.sleep(.06)
+    if current == "source" or (first == "source" and current != "target"):
+        raise ValueError("Stale canvas after edit")
+    if first == "source" and current == "target":
+        event["preview_verified"] = True
+    elif band is not None and visual["clean"] and visual["dirty"] != visual["clean"]:
+        if learned_caption:
+            visual["learned"] = True
+        elif read_caption:
+            visual["model"] = read_caption(band)
+            # A model can request reinspection, never authorize a command.
+            if visual["model"] != "marked":
+                check, _ = _view(app, child, source, ops)
+                visual["recheck"] = check
+                if check == "source":
+                    raise ValueError("Contradictory canvas before save")
+    dirty_band = band
     issue("save", after, True, target)
     for _ in range(15):
         time.sleep(.08)
@@ -159,9 +254,18 @@ def edit(app, bridge, path, ops, event):
             continue
         if _digest(source) != initial or not proof.image_matches(source, path, ops):
             raise ValueError("Native canvas pixel mismatch")
+        saved, band = _view(app, child, source, ops)
+        visual.update(saved=saved, final=_fingerprint(band))
+        if saved == "source":
+            raise ValueError("Unexpected canvas reversal after save")
+        visual["marker_removed"] = _marker_removed(dirty_band, band)
+        visual["cycle"] = bool(visual["marker_removed"] and visual["clean"] and visual["final"] and visual["dirty"]
+                               and visual["dirty"] not in (visual["clean"], visual["final"])
+                               and visual.get("model", "marked") == "marked")
         time.sleep(.08)
         if _digest(path) == final and _digest(source) == initial and _active(app, path) == (child, False, target):
-            event.update(pixels_verified=True, save_verified=True, written=True, stable_reads=2, saved_digest=final)
+            event.update(pixels_verified=True, save_verified=True, written=True, stable_reads=2,
+                         saved_digest=final, observed=[op])
             return
         break
     raise ValueError("Unstable native canvas save")

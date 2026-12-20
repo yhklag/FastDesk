@@ -22,6 +22,37 @@ class LocalViewTest(unittest.TestCase):
             self.assertEqual(views.classify(Image.new("RGB", (80, 80))), "blank")
             start.assert_not_called()
 
+    def test_caption_crops_background_and_does_not_infer_missing_text(self):
+        tile = Image.new("RGB", (720, 24), (240, 240, 240))
+        with localview.LocalView() as views, patch.object(views, "_infer", return_value="marked") as infer:
+            views.backend = "cpu"
+            self.assertEqual(views.caption_state(tile), "unknown")
+            infer.assert_not_called()
+            for i in range(75):
+                tile.putpixel((22 + i, 12), (i, 0, 0))
+            tile.putpixel((710, 10), (30, 40, 60))
+            self.assertEqual(localview._title_strip(tile).size, (144, 24))
+            self.assertEqual(views.caption_state(tile), "marked")
+            self.assertEqual(infer.call_args.args[1], ("marked", "clean", "unknown"))
+            views.backend = "gui-actor"
+            self.assertEqual(views.caption_state(tile), "unknown")
+            infer.assert_called_once()
+
+    def test_caption_deadline_covers_queue_startup_and_inference(self):
+        with localview.LocalView() as views, patch.object(localview, "_server") as server:
+            views.backend = "cuda"
+            with views._lock, self.assertRaises(TimeoutError):
+                views._infer({}, until=time.monotonic() + .01)
+            with self.assertRaises(TimeoutError):
+                views._infer({}, until=time.monotonic() - 1)
+            server.assert_not_called()
+            until = time.monotonic() + 2
+            with patch.object(views, "_start", side_effect=lambda t: setattr(views, "_proc", Mock())) as start:
+                with patch.object(views, "_request", return_value={"choices": [{"message": {"content": "marked"}}]}) as ask:
+                    self.assertEqual(views._infer({}, until=until), "marked")
+                    start.assert_called_once_with(until)
+                    ask.assert_called_once_with(until, {})
+
     def test_model_path_and_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
