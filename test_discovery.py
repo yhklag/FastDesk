@@ -99,6 +99,27 @@ class DiscoveryTests(unittest.TestCase):
             model.assert_called_once()
             local.assert_called_once()
 
+    def test_retry_interrupted_constraint_inference_once(self):
+        request = {"goal": "inspect", "tables": {}, "originals": {"x": {}}}
+        for error in (RuntimeError("deepseek request failed or returned invalid JSON"), TimeoutError()):
+            attempts = []
+            with (patch.object(discovery.planner, "cloud_intent", side_effect=[error, {"accepted": True}]) as model,
+                  patch.object(discovery.planner, "structured", side_effect=TimeoutError()) as local):
+                self.assertEqual(discovery.decide("constraints", request, attempts), {"accepted": True})
+                self.assertEqual(model.call_count, 2)
+                self.assertEqual(model.call_args_list[0].args[2], model.call_args_list[1].args[2])
+                self.assertEqual(attempts, ["compact"])
+                local.assert_not_called()
+
+    def test_doubly_interrupted_check_preserves_independent_fallback(self):
+        error = RuntimeError("deepseek request failed or returned invalid JSON")
+        request = {"goal": "inspect", "tables": {"x": []}, "originals": {}}
+        with (patch.object(discovery.planner, "cloud_intent", side_effect=error) as model,
+              patch.object(discovery.planner, "structured", return_value={"keep": {}}) as local):
+            self.assertEqual(discovery.decide("constraints", request, []), {"keep": {}})
+            self.assertEqual(model.call_count, 2)
+            local.assert_called_once()
+
     def test_local_recovery_only_for_unavailable_decision(self):
         attempts = []
         with (

@@ -174,21 +174,80 @@ def _pixel(rows):
     return hits[0] if len(hits) == 1 else None
 
 
-def _sampled_state(image, op, points, readings):
-    """Check the spatial relation independently of the reported colors and window title."""
-    if len(readings) != 4 or len({value for _, _, value in readings}) < 3:
+def _mapping(points, readings):
+    """Map a measured client rectangle to image coordinates, including zoom and pan."""
+    if len(points) != 4 or len(readings) != 4:
         return None
-    (x, y, _), (u, b, _), (c, v, _), (p, q, _) = readings
-    if (c, b, p, q) != (x, y, u, v) or not (0 <= x < u and 0 <= y < v):
+    (x, y), (u, b), (c, v), (p, q) = points
+    dx, dy = u - x, v - y
+    if (c, b, p, q) != (x, y, u, v) or min(dx, dy) <= 0:
         return None
-    dx, dy = points[-1][0] - points[0][0], points[-1][1] - points[0][1]
-    # The view can be scrolled and uniformly zoomed. Allow one pixel of rounding on each axis.
-    if abs((u - x) * dy - (v - y) * dx) > dx + dy:
+    (i, j, _), (r, k, _), (m, s, _), (t, z, _) = readings
+    if (m, k, t, z) != (i, j, r, s) or not (0 <= i < r and 0 <= j < s):
+        return None
+    if abs((r-i) * dy - (s-j) * dx) > dx + dy:
+        return None
+    sx, sy = (r-i) / dx, (s-j) / dy
+    return (sx, i - x*sx), (sy, j - y*sy)
+
+
+def _moved(x, y, size, op):
+    w, h = size
+    return {"cw": (h-1-y, x), "ccw": (y, w-1-x), "half": (w-1-x, h-1-y),
+            "mirror": (w-1-x, y), "flip": (x, h-1-y)}[op]
+
+
+def _features(image, op, readings):
+    """Choose diverse, changing pixels away from previously measured positions."""
+    left, top, _ = readings[0]
+    right, bottom, _ = readings[-1]
+    if right >= image.width or bottom >= image.height:
+        return []
+    candidates = {}
+    for i in range(1, 12):
+        for j in range(1, 12):
+            x = left + (right-left)*i//12
+            y = top + (bottom-top)*j//12
+            u, v = _moved(x, y, image.size, op)
+            color = image.getpixel((x, y))
+            if not color[3] or (x, y) == (u, v):
+                continue
+            contrast = 0
+            if u < image.width and v < image.height:
+                contrast = max(abs(a-b) for a, b in zip(color, image.getpixel((u, v))))
+                if not contrast:
+                    continue
+            candidates[x, y] = (color, contrast + max(color[:3]) - min(color[:3]))
+    used = [(x, y) for x, y, _ in readings]
+    selected = []
+    while candidates and len(selected) < 3:
+        def score(point):
+            x, y = point
+            gap = min(((x-i)/(right-left))**2 + ((y-j)/(bottom-top))**2 for i, j in used)
+            if len(selected) == 2:
+                (u, v), (r, s) = selected
+                area = abs((x-u)*(s-v) - (y-v)*(r-u))
+                gap *= min(1, 8*area/((right-left)*(bottom-top)))
+            return gap * (1 + candidates[point][1]/512)
+        best = max(candidates, key=score)
+        if score(best) <= 0:
+            break
+        used.append(best)
+        selected.append(best)
+        candidates = {p: item for p, item in candidates.items() if item[0] != candidates[best][0]}
+    return selected
+
+
+def _sampled_state(image, op, points, readings, extra=()):
+    """Compare every measured color with both hypotheses independently of the title."""
+    samples = [*readings, *extra]
+    if (not _mapping(points, readings) or len({value for _, _, value in samples}) < 3
+            or len({(x, y) for x, y, _ in samples}) != len(samples)):
         return None
 
     def matches(frame):
-        return (u < frame.width and v < frame.height
-                and all(frame.getpixel((i, j)) == color for i, j, color in readings))
+        return all(0 <= i < frame.width and 0 <= j < frame.height and frame.getpixel((i, j)) == color
+                   for i, j, color in samples)
 
     before = matches(image)
     after = matches(image.transpose(proof.TRANSFORMS[op]))
@@ -224,21 +283,59 @@ def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alt
             raise ValueError("Lost canvas sample binding")
 
     start = time.monotonic()
-    for x, y in points:
+
+    def observe(x, y):
         guard()
         if time.monotonic() - start > 1:
             return None
         gui.SendMessageTimeout(child, 0x200, 0, x | (y << 16), 2, 300)  # WM_MOUSEMOVE, no buttons
-        reading = _pixel(bridge.call(bar)["rows"])
+        return _pixel(bridge.call(bar)["rows"])
+
+    for x, y in points:
+        reading = observe(x, y)
         if not reading:
             return None
         reads.append(reading)
-    guard()
+    axes = _mapping(points, reads)
+    if not axes:
+        return None
     with Image.open(source) as image:
-        state = _sampled_state(image.convert("RGBA"), op, points, reads)
+        rgba = image.convert("RGBA")
+    pre = visual.get("pre_samples", {})
+    if modified:
+        wanted = [_moved(x, y, rgba.size, op) for x, y, _ in pre.get("features", [])]
+    else:
+        wanted = _features(rgba, op, reads)
+    extra = []
+    probes = []
+    matched = 0
+    for goal in wanted:
+        target = tuple(round((a-shift)/scale) for a, (scale, shift) in zip(goal, axes))
+        for _ in range(2 if modified else 1):
+            if target in points or target in probes or not (0 <= target[0] < w and 0 <= target[1] < h):
+                break
+            seen = observe(*target)
+            if not seen or any(abs(a-b) > 1 for a, b in zip(seen[:2], goal)):
+                return None
+            probes.append(target)
+            extra.append(seen)
+            if seen[:2] == goal:
+                matched += 1
+                break
+            # Round-trip the measured error once. Keep both readings for the color check.
+            target = tuple(a + round((b-c)/axis[0]) for a, b, c, axis in zip(target, goal, seen, axes))
+    guard()
+    state = _sampled_state(rgba, op, points, reads, extra)
     key = "cross_samples" if alternate else "post_samples" if modified else "pre_samples"
-    visual[key] = dict(points=points, readings=reads, state=state,
+    unit = all(scale == 1 for scale, _ in axes)
+    visual[key] = dict(points=points, readings=reads, state=state, probes=probes, features=extra, unit=unit,
                        ms=round((time.monotonic() - start) * 1000, 2))
+    if modified and not alternate and state == "target":
+        visual["tracked"] = matched
+        # Fractional zoom can make different image pixels land on the same cursor location.
+        if (matched == 3 and unit and pre.get("unit")
+                and len({c for _, _, c in extra}) == 3):
+            visual["motion_verified"] = True
     return state
 
 
@@ -343,6 +440,8 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
         # The same unchanged suffix can prove insertion before save as well as removal after it.
         if size == target and _marker_removed(band, original_band):
             visual["marker_inserted"] = True
+        elif visual.get("motion_verified") and read_caption:
+            visual["caption_skipped"] = True
         elif learned_caption:
             visual["learned"] = True
         elif read_caption:

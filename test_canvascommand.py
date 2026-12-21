@@ -50,6 +50,54 @@ class CanvasSamplingTests(unittest.TestCase):
         self.assertIsNone(canvas._sampled_state(self.image, "mirror", self.points,
                                                 [(x * 20, y, c) for x, y, c in self.live]))
 
+    def test_motion_matches_independent_image_coordinates(self):
+        image = Image.new("RGBA", (15, 11))
+        for x, y in ((1, 3), (14, 9), (7, 0)):
+            image.putpixel((x, y), (x, y, 71, 255))
+            for op, method in canvas.proof.TRANSFORMS.items():
+                moved = canvas._moved(x, y, image.size, op)
+                self.assertEqual(image.transpose(method).getpixel(moved), image.getpixel((x, y)))
+
+    def test_supporting_points_resolve_ambiguous_grid(self):
+        image = Image.new("RGBA", self.image.size, "white")
+        blank = [(x, y, image.getpixel((x, y))) for x, y in self.locations]
+        self.assertFalse(canvas._features(image, "mirror", blank))
+        for x in range(18, 28):
+            for y in range(11, 23):
+                image.putpixel((x, y), (x, y, 100, 255))
+        points = canvas._features(image, "mirror", blank)
+        self.assertEqual(len(set(points)), 3)
+        self.assertFalse(set(points).intersection(self.locations))
+        extra = [(x, y, image.getpixel((x, y))) for x, y in points]
+        self.assertIsNone(canvas._sampled_state(image, "mirror", self.points, blank))
+        self.assertEqual(canvas._sampled_state(image, "mirror", self.points, blank, extra), "source")
+        extra[1] = (*points[1], (0, 0, 10, 255))
+        self.assertEqual(canvas._sampled_state(image, "mirror", self.points, blank, extra), "conflict")
+
+    def test_reject_skewed_mouse_coordinates_and_unknown_scale(self):
+        for points in (self.points[:3], self.points[::-1], self.points[:3]+[(27, 21)],
+                       [self.points[0]] * 4):
+            self.assertIsNone(canvas._mapping(points, self.live))
+        self.assertEqual(canvas._mapping(self.points, self.live), ((2, -12), (2, -12)))
+
+    def test_only_verified_same_pixels_in_an_unscaled_view_can_replace_caption_inference(self):
+        for exact, calls in ((True, 0), (False, 1)):
+            def observe(app, bridge, path, child, source, op, modified, visual):
+                if modified:
+                    visual["motion_verified"] = exact
+                return "target" if modified else "source"
+
+            with patch.object(canvas, "_probe_pixels", side_effect=observe):
+                case = CanvasCommandTests()
+                case._exercise(frames=["blank"] * 4, prediction="marked")
+                visual = case.event["visual"]
+                self.assertEqual(int("model" in visual), calls)
+                self.assertNotIn("preview_verified", case.event)
+                self.assertNotIn("learned", visual)
+                with self.assertRaisesRegex(ValueError, "pixel mismatch"):
+                    case._exercise(frames=["blank"] * 4, prediction="marked", corrupt=True)
+                self.assertNotIn("written", case.event)
+
     def test_transient_sample_conflict_requires_two_fresh_observations(self):
         with patch.object(canvas, "_probe_pixels", side_effect=["source", "conflict", "target", "target"]) as sample:
             case = CanvasCommandTests()
