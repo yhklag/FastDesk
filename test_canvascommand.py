@@ -99,6 +99,46 @@ class CanvasSamplingTests(unittest.TestCase):
                 self.assertEqual(canvas._survey_read(lambda x, y: canvas._pixel([]), (9, 12), v), expected)
                 self.assertEqual(pixels.call_count, 1 if readings[0] else (3 if learned else 2))
 
+    def test_recheck_saved_view_matches_every_previous_site_and_color(self):
+        points = [(10, 2), (11, 4), (14, 12)]
+        values = [(i, 6, (21, 30, i, 255)) for i in range(3)]
+        frame = dict(points=points[:1], probes=points[1:2], visits=points[2:],
+                     readings=values[:1], features=values[1:2], survey=values[2:])
+        for last, state in ((values[2], "target"), (None, "missing"), ((4, 6, values[2][2]), "conflict"),
+                            ((2, 6, (11, 40, 30, 255)), "conflict")):
+            actual = dict(zip(points, values[:2]+[last]))
+            record = {}
+            self.assertEqual(canvas._saved_points(lambda x, y: actual[x, y], frame, record), state)
+            self.assertEqual(len(record["readings"]), 3)
+
+    def test_after_save_rechecks_do_not_issue_a_second_save(self):
+        for replies, accepted in ((["missing", "target"], True), (["missing"] * 2, False),
+                                  (["conflict", "target", "target"], True),
+                                  (["conflict", "target", "missing"], False), (["conflict"] * 2, False)):
+            with self.subTest(replies=replies):
+                case = CanvasCommandTests()
+                pending = iter(replies)
+
+                def observe(*args, saved=False, **kwargs):
+                    if saved:
+                        return next(pending)
+                    if args[-2]:
+                        args[-1]["post_samples"] = {"state": "target"}
+                        return "target"
+                    return "source"
+
+                with patch.object(canvas, "_probe_pixels", side_effect=observe):
+                    if accepted:
+                        case._exercise(frames=["blank"] * 6)
+                        self.assertTrue(case.event["visual"]["saved_verified"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "canvas"):
+                            case._exercise(frames=["blank"] * 6)
+                        self.assertNotIn("written", case.event)
+                self.assertTrue(case.event["save_dispatched"])
+                self.assertTrue(case.event["disk_match"])
+                self.assertEqual(case.commands, [70, 33])
+
     def test_motion_matches_independent_image_coordinates(self):
         image = Image.new("RGBA", (15, 11))
         for x, y in ((1, 3), (14, 9), (7, 0)):

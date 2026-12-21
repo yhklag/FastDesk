@@ -5340,7 +5340,8 @@ def run(tmp, x, port):
             if not (type(rounds) is int and 0 < rounds <= caps.get("written", 0) and not caps.get("failed")):
                 rounds = 0
             canvascommand.edit(app, bridge, path, ops, event, read_caption=reader, learned_caption=bool(learned),
-                               survey_round=rounds, prior_gap=gap)
+                               survey_round=rounds, prior_gap=gap,
+                               prior_saved_gap=bool(caps.get("uncertain") and evidence.get("saved_gap")))
 
         def locate_tool(snapshot, ops, event):
             # Only a corroborated toolbar control can become a command.
@@ -5666,7 +5667,7 @@ def run(tmp, x, port):
                 save(n, None)
                 log["errors"].pop(n, None)
             except (ValueError, RuntimeError, OSError, gui.error) as err:
-                if n not in apps:
+                if n not in apps or receipt.get("save_dispatched"):
                     log["errors"][n] = str(err)[:120]
                 log["runs"].append(dict(name=n, error=str(err)[:100], raster=receipt))
             record()
@@ -5864,6 +5865,14 @@ def run(tmp, x, port):
                     (out / (n + ".error.txt")).write_text(traceback.format_exc(), "utf8")
                     editor = selected[n]
                     failure = str(e)[:100]
+                    latest = log["steps"][n][-1] if log["steps"][n] else {}
+                    if latest.get("method") == "native_canvas" and latest.get("save_dispatched"):
+                        # Preserve the actual disk outcome. Rebinding would restore the input over it.
+                        log["runs"].append(dict(name=n, editor=editor, error=failure))
+                        log["errors"][n] = failure
+                        save(n, None)
+                        record()
+                        continue
                     if (isinstance(e, soundaction.ProjectRate) and (n, editor) not in project_rates
                             and e.rate in (44100, 48000, 96000)
                             and (states[n][3].get("single_clip") or states[n][3].get("bound_mix"))

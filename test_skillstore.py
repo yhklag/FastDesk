@@ -171,6 +171,60 @@ class SkillStoreTests(unittest.TestCase):
         t["runs"] = [failed, failed]
         self.assertNotIn("survey_gap", evidence())
 
+    def test_saved_but_unobserved_canvas_is_neither_success_nor_format_failure(self):
+        t = self.trace
+        error = "Saved canvas feedback missing"
+        t.update(passed=False, runs=[dict(name=self.name, editor="artist", error=error)],
+                 errors={self.name: error})
+        step = t["steps"][self.name][0]
+        step.update(method="native_canvas", written=False, source_verified=True, save_dispatched=True, disk_match=True,
+                    visual=dict(saved_verified=False, saved_status=['missing', 'missing']))
+        for carrier in (False, True):
+            if carrier:
+                t["attempts"][0].update(helper=True, carrier="clip.png", error=error)
+                t.update(steps={}, runs=[dict(name=self.name, error=error, raster=dict(step, helper="artist", window="clip.png"))])
+            c = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".png" if carrier else ".bmp"]
+            self.assertEqual((c["written"], c["failed"], c["uncertain"]), (0, 0, 1))
+            self.assertEqual(c["evidence"], {"saved_gap": 1})
+
+    def test_saved_canvas_contradiction_never_teaches_an_extra_missing_read(self):
+        t = self.trace
+        error = "Saved canvas feedback conflict"
+        t.update(passed=False, runs=[dict(name=self.name, editor="artist", error=error)],
+                 errors={self.name: error})
+        step = t["steps"][self.name][0]
+        step.update(method="native_canvas", written=False, source_verified=True, save_dispatched=True, disk_match=True)
+        c = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+        self.assertEqual((c["written"], c["failed"], c["uncertain"]), (0, 0, 1))
+        self.assertNotIn("saved_gap", c.get("evidence", {}))
+        step["disk_match"] = False
+        c = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+        self.assertEqual(c["failed"], 1)
+
+    def test_dispatched_survey_requires_positive_post_save_evidence(self):
+        t = self.trace
+        step = t["steps"][self.name][0]
+        step.update(method="native_canvas", predicted=["half"], observed=["half"], stable_reads=2, save_dispatched=True,
+                    source_verified=True, written=True, save_verified=True, pixels_verified=True, disk_match=True,
+                    saved_digest="proof", visual=dict(sampled_transition=True, saved_status=["missing", "target"],
+                                                     saved_verified=True))
+        self.assertEqual(skillstore.receipt(step), "native_canvas")
+        for visual in (dict(sampled_transition=True), dict(sampled_transition=True, saved_verified=False),
+                       dict(sampled_transition=True, saved_status=["conflict", "target"], saved_verified=True)):
+            step["visual"] = visual
+            self.assertEqual(skillstore.receipt(step), "")
+
+    def test_changed_child_after_dispatch_does_not_teach_format_failure(self):
+        t = self.trace
+        error = "Changed canvas after save"
+        t["checks"][self.name]["ok"] = False
+        t.update(passed=False, runs=[dict(name=self.name, editor="artist", error=error)],
+                 errors={self.name: error})
+        t["steps"][self.name][0].update(method="native_canvas", written=False, source_verified=True, save_dispatched=True)
+        c = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+        self.assertEqual((c["written"], c["failed"], c["uncertain"]), (0, 0, 1))
+        self.assertNotIn("saved_gap", c.get("evidence", {}))
+
     def test_only_verified_marker_can_teach_a_caption_cycle(self):
         t = self.trace
         step = t["steps"][self.name][0]

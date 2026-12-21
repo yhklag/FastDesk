@@ -32,7 +32,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_v
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "read_denied", "document_buffer", "canvas_panel", "clip_render",
               "lost_after_save", "shortcut_rejected", "value_ignored", "range_rejected", "save_notice", "visual_menu", "native_canvas",
-              "pixel_survey", "survey_gap", "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
+              "pixel_survey", "survey_gap", "saved_gap", "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
 
@@ -123,6 +123,15 @@ def receipt(step):
         ok = (image.get("source_verified") and image.get("written") and image.get("pixels_verified")
               and image.get("predicted") and image["predicted"] == image.get("observed")
               and image.get("save_verified") and image.get("stable_reads") == 2 and image.get("saved_digest"))
+        if image.get("save_dispatched"):
+            visual = image.get("visual")
+            if not image.get("disk_match") or not isinstance(visual, dict):
+                return ""
+            if visual.get("sampled_transition"):
+                states = visual.get("saved_status")
+                if not isinstance(states, list) or not states or visual.get("saved_verified") is not True:
+                    return ""
+                ok = ok and states[-1] == "target" and ("conflict" not in states or states[-2:] == ["target", "target"])
         return "native_canvas" if ok else ""
     return None
 
@@ -205,14 +214,23 @@ def _record(memory, trace, lesson):
             reason = failures.get((name, app), "")
             end = segment[-1] if segment else {}
             if (attempt.get("helper") and attempt.get("carrier")
-                    and attempt.get("error") == "Canvas survey unavailable"):
-                # A helper that never saved leaves its receipt on the failed run, not the main editor.
+                    and attempt.get("error")):
+                # A failed helper leaves its receipt on the run, apart from the main editor.
                 matches = [r["raster"] for r in trace.get("runs", [])
                            if r.get("name") == name and r.get("error") == attempt["error"]
                            and isinstance(r.get("raster"), dict) and r["raster"].get("helper") == app
                            and r["raster"].get("window") == attempt["carrier"]]
                 if len(matches) == 1:
                     reason, end = attempt["error"], matches[0]
+            if (reason and end.get("method") == "native_canvas" and end.get("source_verified")
+                    and end.get("save_dispatched") and not end.get("written")
+                    and (end.get("disk_match") or reason == "Changed canvas after save")):
+                counts["uncertain"] += 1
+                visual = end.get("visual")
+                if (reason == "Saved canvas feedback missing" and isinstance(visual, dict)
+                        and visual.get("saved_status") in (["missing"] * 2, ["missing"] * 3)):
+                    _count(counts, "saved_gap")
+                continue
             if (reason == "Canvas survey unavailable" and end.get("method") == "native_canvas"
                     and end.get("source_verified") and not end.get("written")
                     and isinstance(end.get("visual"), dict) and end["visual"].get("survey_missing") is True

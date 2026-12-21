@@ -319,7 +319,24 @@ def _sampled_state(image, op, points, readings, extra=()):
     return "source" if before else "target" if after else "conflict"
 
 
-def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alternate=False):
+def _saved_points(observe, frame, record):
+    """Compare the clean document to the positions and colors verified just before Save."""
+    points = frame["points"] + frame["probes"] + frame["visits"]
+    expected = frame["readings"] + frame["features"] + frame["survey"]
+    if not points or len(expected) != len(points):
+        return "missing"
+    readings = record["readings"] = []
+    for pos, previous in zip(points, expected):
+        reading = observe(*pos)
+        readings.append(reading)
+        if reading is None:
+            return "missing"
+        if reading != previous:
+            return "conflict"
+    return "target"
+
+
+def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alternate=False, saved=False):
     """Ask the application for live pixel feedback without moving the system cursor."""
     if bridge is None:
         return None
@@ -353,6 +370,17 @@ def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alt
             return None
         gui.SendMessageTimeout(child, 0x200, 0, x | (y << 16), 2, 300)  # WM_MOUSEMOVE, no buttons
         return _pixel(bridge.call(bar)["rows"])
+
+    if saved:
+        previous = visual["post_samples"]
+        if previous["client"] != (w, h):
+            return "conflict"
+        record = {}
+        visual.setdefault("saved_samples", []).append(record)
+        state = _saved_points(observe, previous, record)
+        guard()
+        record.update(state=state, ms=round((time.monotonic()-start)*1000, 2))
+        return state
 
     for x, y in points:
         reading = observe(x, y)
@@ -402,7 +430,7 @@ def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alt
     state = _sampled_state(rgba, op, points, reads, extra + survey)
     key = "cross_samples" if alternate else "post_samples" if modified else "pre_samples"
     unit = all(scale == 1 for scale, _ in axes)
-    visual[key] = dict(points=points, readings=reads, state=state, probes=probes, features=extra, unit=unit,
+    visual[key] = dict(client=(w, h), points=points, readings=reads, state=state, probes=probes, features=extra, unit=unit,
                        visits=visits, survey=survey,
                        ms=round((time.monotonic() - start) * 1000, 2))
     if modified and not alternate and state == "target":
@@ -439,7 +467,8 @@ def _fingerprint(band):
         return hashlib.sha256(band.tobytes()).hexdigest()[:16]
 
 
-def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=False, survey_round=0, prior_gap=False):
+def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=False, survey_round=0, prior_gap=False,
+         prior_saved_gap=False):
     """Accept an edit only after the active document changes and the saved pixels agree."""
     roam.private_desktop()
     name, proc, root = app
@@ -467,9 +496,11 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
                 or _commands(roam.menus(root), op) != menu or _active(app, path) != (child, modified, dimensions)):
             raise ValueError("Native image command changed")
         event.setdefault("actions", []).append(label)
+        if key == "save":
+            event["save_dispatched"] = True
         gui.SendMessageTimeout(root, 0x111, command, 0, 2, 2500)  # WM_COMMAND
 
-    visual = event["visual"] = {"survey_round": survey_round, "prior_gap": prior_gap}
+    visual = event["visual"] = {"survey_round": survey_round, "prior_gap": prior_gap, "prior_saved_gap": prior_saved_gap}
     first, band = _view(app, child, source, ops)
     original_band = band
     visual.update(before=first, clean=_fingerprint(band))
@@ -533,22 +564,66 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
     for _ in range(15):
         time.sleep(.08)
         final = _digest(path)
-        if final == initial or _active(app, path) != (child, False, target):
+        if final == initial:
             continue
-        if _digest(source) != initial or not proof.image_matches(source, path, ops):
-            raise ValueError("Native canvas pixel mismatch")
+        try:
+            current_child, dirty, dimensions = _active(app, path)
+        except (ValueError, gui.error):
+            event["binding_waits"] = event.get("binding_waits", 0) + 1
+            continue
+        if current_child != child:
+            raise ValueError("Changed canvas after save")
+        if not dirty and dimensions == target:
+            break
+    else:
+        raise ValueError("Unstable native canvas save")
+    if _digest(source) != initial or not proof.image_matches(source, path, ops):
+        raise ValueError("Native canvas pixel mismatch")
+    event["disk_match"] = True
+
+    # A good file can coexist with a stale view. Only read after dispatch.
+    start = time.monotonic()
+    sampled = bool(visual.get("post_samples"))
+    required = 1
+    limit = 2 + int(bool(prior_saved_gap))
+    for attempt in range(limit + 1):
+        if attempt:
+            time.sleep(.05)
+            if _digest(path) != final or _digest(source) != initial or _active(app, path) != (child, False, target):
+                raise ValueError("Unstable native canvas save")
         saved, band = _view(app, child, source, ops)
         visual.update(saved=saved, final=_fingerprint(band))
+        if not sampled:
+            if saved == "source":
+                raise ValueError("Unexpected canvas reversal after save")
+            break
         if saved == "source":
-            raise ValueError("Unexpected canvas reversal after save")
-        visual["marker_removed"] = _marker_removed(dirty_band, band)
-        visual["cycle"] = bool(visual["marker_removed"] and visual["clean"] and visual["final"] and visual["dirty"]
-                               and visual["dirty"] not in (visual["clean"], visual["final"])
-                               and visual.get("model", "marked") == "marked")
-        time.sleep(.08)
-        if _digest(path) == final and _digest(source) == initial and _active(app, path) == (child, False, target):
-            event.update(pixels_verified=True, save_verified=True, written=True, stable_reads=2,
-                         saved_digest=final, observed=[op])
-            return
-        break
-    raise ValueError("Unstable native canvas save")
+            status = "conflict"
+        else:
+            status = _probe_pixels(app, bridge, path, child, source, op, False, visual, saved=True) or "missing"
+        history = visual.setdefault("saved_status", [])
+        history.append(status)
+        if status == "target":
+            required -= 1
+            if not required:
+                visual["saved_verified"] = True
+                break
+        elif status == "conflict":
+            if history.count("conflict") > 1:
+                raise ValueError("Saved canvas feedback conflict")
+            required = 2
+        elif "conflict" in history:
+            raise ValueError("Saved canvas feedback conflict")
+        elif len(history) >= limit:
+            raise ValueError("Saved canvas feedback missing")
+    else:
+        raise ValueError("Saved canvas feedback conflict")
+    visual["marker_removed"] = _marker_removed(dirty_band, band)
+    visual["cycle"] = bool(visual["marker_removed"] and visual["clean"] and visual["final"] and visual["dirty"]
+                           and visual["dirty"] not in (visual["clean"], visual["final"])
+                           and visual.get("model", "marked") == "marked")
+    time.sleep(max(0, .08 - (time.monotonic() - start)))
+    if _digest(path) != final or _digest(source) != initial or _active(app, path) != (child, False, target):
+        raise ValueError("Unstable native canvas save")
+    event.update(pixels_verified=True, save_verified=True, written=True, stable_reads=2,
+                 saved_digest=final, observed=[op])
