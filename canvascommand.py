@@ -238,6 +238,69 @@ def _features(image, op, readings):
     return selected
 
 
+def _frontier(image, op, axes, client, samples, prior):
+    """Rank visible, changing content by distance from observations in this frame."""
+    inverse = {"cw": "ccw", "ccw": "cw"}.get(op, op)
+    w, h = image.size[::-1] if op in ("cw", "ccw") else image.size
+    grid = []
+    for size, length, (scale, shift) in zip((w, h), client, axes):
+        low, high = max(3, shift), min(size-4, shift + scale*(length-1))
+        if high-low < 12:
+            return []
+        grid.append([round((low+(high-low)*(i+.5)/13-shift)/scale) for i in range(13)])
+
+    def distance(p, q):
+        return ((p[0]-q[0])/w)**2 + ((p[1]-q[1])/h)**2
+
+    choices = {}
+    for u in grid[0]:
+        for v in grid[1]:
+            x, y = (round(a*scale+shift) for a, (scale, shift) in zip((u, v), axes))
+            if not (0 <= u < client[0] and 0 <= v < client[1] and 0 <= x < w and 0 <= y < h):
+                continue
+            color = image.getpixel(_moved(x, y, (w, h), inverse))
+            if not color[3]:
+                continue
+            contrast = 0
+            if x < image.width and y < image.height:
+                contrast = max(abs(a-b) for a, b in zip(color, image.getpixel((x, y))))
+                if not contrast:
+                    continue
+            gap = min(distance((x, y), seen) for seen in samples)
+            choices[x, y] = ((u, v), gap, 1 + contrast/255)
+
+    # Rebuild the ranking from the current view. Only a count crosses sessions.
+    offset = 6 * (prior % 4)
+    ranked = []
+    while choices and len(ranked) < offset+6:
+        point = max(choices, key=lambda p: choices[p][1]*choices[p][2])
+        pos, gap, _ = choices.pop(point)
+        if gap < .0025:
+            break
+        ranked.append(pos)
+        for q, (loc, space, weight) in choices.items():
+            choices[q] = loc, min(space, distance(q, point)), weight
+    return ranked[offset:] or ranked[:6]
+
+
+def _survey_read(observe, pos, visual):
+    # Only silence is retried here. Any color returned must be evaluated.
+    reading = observe(*pos)
+    for _ in range(2 if visual.get("prior_gap") else 1):
+        if reading is not None:
+            break
+        time.sleep(.04)
+        visual["survey_retries"] = visual.get("survey_retries", 0) + 1
+        reading = observe(*pos)
+    return reading
+
+
+def _same_sites(first, second):
+    def sites(frame):
+        return [row[:2] for k in ("readings", "features", "survey") for row in frame.get(k, ())]
+    return sites(first or {}) == sites(second or {})
+
+
 def _sampled_state(image, op, points, readings, extra=()):
     """Compare every measured color with both hypotheses independently of the title."""
     samples = [*readings, *extra]
@@ -324,11 +387,23 @@ def _probe_pixels(app, bridge, path, child, source, op, modified, visual, *, alt
                 break
             # Round-trip the measured error once. Keep both readings for the color check.
             target = tuple(a + round((b-c)/axis[0]) for a, b, c, axis in zip(target, goal, seen, axes))
+    survey, visits = [], []
+    if modified and not alternate:
+        visits = _frontier(rgba, op, axes, (w, h), reads + extra, visual.get("survey_round", 0))
+        for pos in visits:
+            seen = _survey_read(observe, pos, visual)
+            if seen is None:
+                visual["survey_missing"] = True
+                raise ValueError("Canvas survey unavailable")
+            if any(abs(a*scale+shift-b) > 2.5 for a, b, (scale, shift) in zip(pos, seen, axes)):
+                return None
+            survey.append(seen)
     guard()
-    state = _sampled_state(rgba, op, points, reads, extra)
+    state = _sampled_state(rgba, op, points, reads, extra + survey)
     key = "cross_samples" if alternate else "post_samples" if modified else "pre_samples"
     unit = all(scale == 1 for scale, _ in axes)
     visual[key] = dict(points=points, readings=reads, state=state, probes=probes, features=extra, unit=unit,
+                       visits=visits, survey=survey,
                        ms=round((time.monotonic() - start) * 1000, 2))
     if modified and not alternate and state == "target":
         visual["tracked"] = matched
@@ -364,7 +439,7 @@ def _fingerprint(band):
         return hashlib.sha256(band.tobytes()).hexdigest()[:16]
 
 
-def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=False):
+def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=False, survey_round=0, prior_gap=False):
     """Accept an edit only after the active document changes and the saved pixels agree."""
     roam.private_desktop()
     name, proc, root = app
@@ -394,7 +469,7 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
         event.setdefault("actions", []).append(label)
         gui.SendMessageTimeout(root, 0x111, command, 0, 2, 2500)  # WM_COMMAND
 
-    visual = event["visual"] = {}
+    visual = event["visual"] = {"survey_round": survey_round, "prior_gap": prior_gap}
     first, band = _view(app, child, source, ops)
     original_band = band
     visual.update(before=first, clean=_fingerprint(band))
@@ -428,6 +503,7 @@ def edit(app, bridge, path, ops, event, *, read_caption=None, learned_caption=Fa
             visual["disputed_samples"] = visual.pop("post_samples", None)
             time.sleep(.06)
             if (_probe_pixels(app, bridge, path, child, source, op, True, visual) != "target"
+                    or not _same_sites(visual["disputed_samples"], visual.get("post_samples"))
                     or _probe_pixels(app, bridge, path, child, source, op, True, visual, alternate=True) != "target"):
                 raise ValueError("Conflicting canvas sample after recheck")
             visual["sample_recovered"] = True

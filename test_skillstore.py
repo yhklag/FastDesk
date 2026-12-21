@@ -96,6 +96,81 @@ class SkillStoreTests(unittest.TestCase):
             self.assertEqual(ensemble.learn(t), {})
             model.assert_not_called()
 
+    def test_survey_history_is_a_count_only_after_independent_acceptance(self):
+        t = self.trace
+        step = t["steps"][self.name][0]
+        visual = dict(sampled_transition=True, tracked=3, pre_samples=dict(state="source"),
+                      post_samples=dict(state="target", survey=[[i, 17, [10, 20, 30, 255]] for i in range(6)]))
+        step.update(method="native_canvas", predicted=["half"], observed=["half"], stable_reads=2,
+                    source_verified=True, pixels_verified=True, save_verified=True, saved_digest="proof", visual=visual)
+
+        def count():
+            caps = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+            return caps.get("evidence", {}).get("pixel_survey", 0)
+
+        self.assertEqual(count(), 1)
+        for change in (dict(sampled_transition=False), dict(tracked=1), dict(pre_samples={}),
+                       dict(post_samples=dict(state="conflict")), dict(post_samples=dict(state="target", survey=[]))):
+            step["visual"] = dict(visual, **change)
+            self.assertEqual(count(), 0)
+        step["visual"] = visual
+        skillstore.update(self.path, t, {})
+        skillstore.update(self.path, t, {})
+        caps = skillstore.load(self.path)["capabilities"]["artist"]["1.0"][".bmp"]
+        self.assertEqual(caps["evidence"], {"native_canvas": 2, "pixel_survey": 2})
+        self.assertNotIn("Private", self.path.read_text("utf8"))
+        t["checks"][self.name]["ok"] = False
+        self.assertEqual(count(), 0)
+        t["checks"][self.name]["ok"] = True
+        step["stable_reads"] = 1
+        self.assertEqual(count(), 0)
+
+    def test_unconfirmed_live_feedback_is_not_a_failed_write(self):
+        t = self.trace
+        step = t["steps"][self.name][0]
+        step.update(method="native_canvas", written=False, source_verified=True,
+                    menu_feedback=dict(dirty=True, undo_after=True),
+                    visual=dict(survey_missing=True, pre_samples=dict(state="source")))
+        t.update(passed=False, runs=[dict(name=self.name, editor="artist", error="Canvas survey unavailable")],
+                 errors={self.name: "Canvas survey unavailable"})
+        t["checks"][self.name]["ok"] = False
+
+        def counts():
+            return skillstore.from_trace(t)["capabilities"]["artist"]["1.0"][".bmp"]
+
+        c = counts()
+        self.assertEqual(c["uncertain"], 1)
+        self.assertEqual((c["failed"], c["written"]), (0, 0))
+        self.assertEqual(c["evidence"], {"survey_gap": 1})
+        for change in (dict(written=True), dict(source_verified=False), dict(visual={}), dict(menu_feedback={})):
+            t["steps"][self.name][0] = dict(step, **change)
+            self.assertNotIn("survey_gap", counts().get("evidence", {}))
+
+    def test_lost_survey_on_a_carrier_belongs_to_the_confirmed_helper(self):
+        t = self.trace
+        error = "Canvas survey unavailable"
+        attempt = t["attempts"][0]
+        attempt.update(helper=True, carrier="image.png", error=error)
+        image = dict(method="native_canvas", helper="artist", window="image.png", source_verified=True,
+                     menu_feedback=dict(dirty=True, undo_after=True),
+                     visual=dict(survey_missing=True, pre_samples=dict(state="source")))
+        failed = dict(name=self.name, error=error, raster=image)
+        t.update(passed=False, steps={}, runs=[failed], software={})
+        t["checks"][self.name]["ok"] = False
+
+        def evidence():
+            caps = skillstore.from_trace(t)["capabilities"]["artist"]["1.0"]
+            self.assertNotIn(".bmp", caps)
+            return caps[".png"].get("evidence", {})
+
+        self.assertEqual(evidence(), {"survey_gap": 1})
+        for change in (dict(helper="other"), dict(window="else.png"), dict(written=True)):
+            failed["raster"] = dict(image, **change)
+            self.assertNotIn("survey_gap", evidence())
+        failed["raster"] = image
+        t["runs"] = [failed, failed]
+        self.assertNotIn("survey_gap", evidence())
+
     def test_only_verified_marker_can_teach_a_caption_cycle(self):
         t = self.trace
         step = t["steps"][self.name][0]

@@ -50,6 +50,55 @@ class CanvasSamplingTests(unittest.TestCase):
         self.assertIsNone(canvas._sampled_state(self.image, "mirror", self.points,
                                                 [(x * 20, y, c) for x, y, c in self.live]))
 
+    def test_survey_spreads_over_unseen_content_without_reusing_coordinates(self):
+        frame = Image.new("RGBA", (180, 120))
+        frame.putdata([(x, y, 80, 255) for y in range(frame.height) for x in range(frame.width)])
+        seen = [(x, y, frame.getpixel((x, y))) for x, y in ((55, 45), (120, 45), (55, 85), (120, 85))]
+        axes = ((1, 0), (1, 0))
+        rounds = [canvas._frontier(frame, "mirror", axes, frame.size, seen, i) for i in range(3)]
+        self.assertTrue(all(len(points) == 6 for points in rounds))
+        self.assertEqual(len(set(sum(rounds, []))), 18)
+        self.assertFalse(set(sum(rounds, [])).intersection((x, y) for x, y, _ in seen))
+        self.assertTrue(any(x < 55 or x > 120 for x, y in rounds[0]))
+        self.assertEqual(rounds[1], canvas._frontier(frame, "mirror", axes, frame.size, seen, 1))
+
+    def test_survey_uses_visible_bounds_and_skips_indistinguishable_pixels(self):
+        frame = Image.new("RGBA", (180, 120), "white")
+        axes = ((1.25, -15), (1.25, 28))
+        self.assertEqual(canvas._frontier(frame, "half", axes, (98, 64), self.live, 0), [])
+        frame.paste("blue", (86, 0, 180, 120))
+        for op in ("cw", "half", "ccw"):
+            pts = canvas._frontier(frame, op, axes, (98, 64), self.live, 0)
+            self.assertTrue(pts)
+            w, h = frame.transpose(canvas.proof.TRANSFORMS[op]).size
+            for x, y in pts:
+                self.assertTrue(0 <= x < 98 and 0 <= y < 64)
+                self.assertTrue(0 <= 1.25*x-15 < w and 0 <= 1.25*y+28 < h)
+
+    def test_disagreement_cannot_be_cleared_with_different_samples(self):
+        def observe(*args, **kw):
+            modified, visual = args[-2:]
+            if not modified:
+                return "source"
+            first = "disputed_samples" not in visual
+            visual["post_samples"] = dict(readings=self.live, features=[], survey=[(3 if first else 4, 6, (1, 2, 3, 255))])
+            return "conflict" if first else "target"
+
+        case = CanvasCommandTests()
+        with patch.object(canvas, "_probe_pixels", side_effect=observe), self.assertRaisesRegex(ValueError, "sample"):
+            case._exercise(frames=["blank"] * 4)
+        self.assertEqual(case.commands, [70])
+
+    def test_survey_retries_only_an_absent_read_with_a_finite_budget(self):
+        hit = (9, 12, (66, 14, 31, 255))
+        for learned, readings, expected in (
+                (False, [None, hit], hit), (False, [None, None, hit], None),
+                (True, [None, None, hit], hit), (True, [None] * 4, None), (True, [hit, None], hit)):
+            with patch.object(canvas.time, "sleep"), patch.object(canvas, "_pixel", side_effect=readings) as pixels:
+                v = {"prior_gap": learned}
+                self.assertEqual(canvas._survey_read(lambda x, y: canvas._pixel([]), (9, 12), v), expected)
+                self.assertEqual(pixels.call_count, 1 if readings[0] else (3 if learned else 2))
+
     def test_motion_matches_independent_image_coordinates(self):
         image = Image.new("RGBA", (15, 11))
         for x, y in ((1, 3), (14, 9), (7, 0)):

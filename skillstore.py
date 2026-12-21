@@ -32,7 +32,7 @@ TECHNIQUES = {"soft_break", "layout_keys", "plain_text", "menu_undo", "samples_v
               "context_export", "missed_menu", "missed_surface", "preview_blocked", "import_pending",
               "missing_picker", "buffer_unsaved", "read_denied", "document_buffer", "canvas_panel", "clip_render",
               "lost_after_save", "shortcut_rejected", "value_ignored", "range_rejected", "save_notice", "visual_menu", "native_canvas",
-              "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
+              "pixel_survey", "survey_gap", "caption_cycle", "native_submenu", "inline_export", "picker_buffer", "numeric_pcm", "menu_cycle", "path_only", "runtime_missing",
               "target_preview", "text_range", "canvas_preview", "editor_deadline", "audio_route", "file_drop", "raster_toolbar"}
 
 
@@ -204,6 +204,24 @@ def _record(memory, trace, lesson):
                     segment.append(e)
             reason = failures.get((name, app), "")
             end = segment[-1] if segment else {}
+            if (attempt.get("helper") and attempt.get("carrier")
+                    and attempt.get("error") == "Canvas survey unavailable"):
+                # A helper that never saved leaves its receipt on the failed run, not the main editor.
+                matches = [r["raster"] for r in trace.get("runs", [])
+                           if r.get("name") == name and r.get("error") == attempt["error"]
+                           and isinstance(r.get("raster"), dict) and r["raster"].get("helper") == app
+                           and r["raster"].get("window") == attempt["carrier"]]
+                if len(matches) == 1:
+                    reason, end = attempt["error"], matches[0]
+            if (reason == "Canvas survey unavailable" and end.get("method") == "native_canvas"
+                    and end.get("source_verified") and not end.get("written")
+                    and isinstance(end.get("visual"), dict) and end["visual"].get("survey_missing") is True
+                    and isinstance(end.get("menu_feedback"), dict) and end["menu_feedback"].get("undo_after")
+                    and end["menu_feedback"].get("dirty")):
+                # No save was dispatched. A missing sensor reply does not disprove format support.
+                counts["uncertain"] += 1
+                _count(counts, "survey_gap")
+                continue
             if (reason == "Saved output read access denied" and end.get("method") == "document_buffer"
                     and end.get("source_verified") and end.get("buffer_verified") and not end.get("written")
                     and end.get("read_exhausted") and end.get("read_denials")
@@ -271,6 +289,13 @@ def _record(memory, trace, lesson):
             if technique == "native_canvas":
                 _count(counts, technique)
                 visual = last.get("raster", last).get("visual") or {}
+                if (isinstance(visual, dict) and visual.get("sampled_transition") is True
+                        and visual.get("tracked") == 3 and isinstance(visual.get("pre_samples"), dict)
+                        and visual["pre_samples"].get("state") == "source" and isinstance(visual.get("post_samples"), dict)
+                        and visual["post_samples"].get("state") == "target"
+                        and isinstance(visual["post_samples"].get("survey"), list)
+                        and len(visual["post_samples"]["survey"]) == 6):
+                    _count(counts, "pixel_survey")
                 if (isinstance(visual, dict) and visual.get("cycle") is True
                         and visual.get("marker_removed") is True and visual.get("model") == "marked"
                         and not visual.get("learned")

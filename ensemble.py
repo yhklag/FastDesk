@@ -5334,7 +5334,13 @@ def run(tmp, x, port):
                     return "unknown"
 
             reader = read_caption if vision_enabled() and views.backend != "gui-actor" else None
-            canvascommand.edit(app, bridge, path, ops, event, read_caption=reader, learned_caption=bool(learned))
+            evidence = caps.get("evidence", {})
+            rounds = evidence.get("pixel_survey", 0)
+            gap = bool(caps.get("uncertain") and evidence.get("survey_gap"))
+            if not (type(rounds) is int and 0 < rounds <= caps.get("written", 0) and not caps.get("failed")):
+                rounds = 0
+            canvascommand.edit(app, bridge, path, ops, event, read_caption=reader, learned_caption=bool(learned),
+                               survey_round=rounds, prior_gap=gap)
 
         def locate_tool(snapshot, ops, event):
             # Only a corroborated toolbar control can become a command.
